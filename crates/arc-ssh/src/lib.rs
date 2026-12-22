@@ -1312,12 +1312,25 @@ mod tests {
             scp,
         );
         let local = session.local_path("big.bin").unwrap();
-        let err = match session
-            .download_with("remote/big.bin", "big.bin", 1 << 20)
-            .await
-        {
-            Err(error) => error,
-            Ok(_) => panic!("the download was not refused"),
+        // Some CI disks answer "Text file busy" for a script that was written a
+        // moment ago (ETXTBSY on Linux); try again before judging the result.
+        let mut attempts = 0;
+        let err = loop {
+            match session
+                .download_with("remote/big.bin", "big.bin", 1 << 20)
+                .await
+            {
+                Err(Error::Io(error))
+                    if cfg!(target_os = "linux")
+                        && error.raw_os_error() == Some(26)
+                        && attempts < 20 =>
+                {
+                    attempts += 1;
+                    time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => break error,
+                Ok(_) => panic!("the download was not refused"),
+            }
         };
         assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
         assert!(!local.exists(), "the partial file was kept");

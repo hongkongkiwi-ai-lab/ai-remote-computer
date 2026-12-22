@@ -22,7 +22,9 @@ pub const KEY_CMD_ENV: &str = "ARC_MASTER_KEY_CMD";
 /// Name of the key file inside the configuration directory.
 pub const KEY_FILE_NAME: &str = "master.key";
 /// Keychain service and account names for the master key.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub const KEYCHAIN_SERVICE: &str = "ai-remote-computer";
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub const KEYCHAIN_ACCOUNT: &str = "master-key";
 /// Set `ARC_MASTER_KEY` to this to keep the master key in the OS keychain.
 pub const KEYCHAIN_KEYWORD: &str = "keychain";
