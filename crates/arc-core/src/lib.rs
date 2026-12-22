@@ -28,6 +28,7 @@ pub use input::{
 pub use protocol::Protocol;
 pub use secret::SecretString;
 pub use session::{
-    Capture, CapturedImage, FrameInfo, GridSpec, ImageFormat, ImageMap, ScreenshotOptions,
-    SessionHandle, SessionManager, SessionState, SessionSummary,
+    Capture, CapturedImage, ChangedRegion, FrameInfo, GridSpec, ImageFormat, ImageMap,
+    InputOutcome, ScreenshotOptions, SessionHandle, SessionManager, SessionState, SessionSummary,
+    StepRecord,
 };

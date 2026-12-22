@@ -1,4 +1,12 @@
 //! Master key resolution.
+//!
+//! Resolution order: `ARC_MASTER_KEY` (base64, 32 bytes, or `keychain` or
+//! `file` to name a store), `ARC_MASTER_KEY_FILE`, `ARC_MASTER_KEY_CMD`, then
+//! `master.key` in the config directory, created with mode 0600 on first use.
+//! `ARC_MASTER_KEY=keychain` keeps the key in the OS keychain on macOS and
+//! Windows. That is opt-in: an unsigned binary that is rebuilt or upgraded
+//! makes macOS ask again before it may read the item, which would hang an
+//! unattended agent.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -13,6 +21,11 @@ pub const KEY_FILE_ENV: &str = "ARC_MASTER_KEY_FILE";
 pub const KEY_CMD_ENV: &str = "ARC_MASTER_KEY_CMD";
 /// Name of the key file inside the configuration directory.
 pub const KEY_FILE_NAME: &str = "master.key";
+/// Keychain service and account names for the master key.
+pub const KEYCHAIN_SERVICE: &str = "ai-remote-computer";
+pub const KEYCHAIN_ACCOUNT: &str = "master-key";
+/// Set `ARC_MASTER_KEY` to this to keep the master key in the OS keychain.
+pub const KEYCHAIN_KEYWORD: &str = "keychain";
 
 /// Where the master key came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +37,8 @@ pub enum KeySource {
     Generated(PathBuf),
     /// Ephemeral: not persisted anywhere.
     Ephemeral,
+    /// The OS keychain (`ARC_MASTER_KEY=keychain`).
+    Keychain,
 }
 
 impl fmt::Display for KeySource {
@@ -34,6 +49,7 @@ impl fmt::Display for KeySource {
             KeySource::Command => write!(f, "command from {KEY_CMD_ENV}"),
             KeySource::Generated(path) => write!(f, "new key file {}", path.display()),
             KeySource::Ephemeral => f.write_str("an ephemeral key"),
+            KeySource::Keychain => f.write_str("the OS keychain"),
         }
     }
 }
@@ -47,13 +63,14 @@ impl MasterKey {
     }
 
     pub fn from_base64(text: &str) -> Result<Self, StoreError> {
-        let decoded = base64::engine::general_purpose::STANDARD
+        let mut decoded = base64::engine::general_purpose::STANDARD
             .decode(text.trim())
             .map_err(|_| StoreError::Key("the master key is not valid base64".into()))?;
         let key: [u8; 32] = decoded
             .as_slice()
             .try_into()
             .map_err(|_| StoreError::Key("the master key must be exactly 32 bytes".into()))?;
+        decoded.zeroize();
         Ok(Self(key))
     }
 
@@ -74,8 +91,21 @@ impl MasterKey {
 
     /// Resolves the key with the precedence documented on the crate.
     pub fn resolve(config_dir: &Path) -> Result<(Self, KeySource), StoreError> {
+        Self::resolve_with(config_dir, KeyBackend::Auto)
+    }
+
+    /// Like [`MasterKey::resolve`], with the default store chosen by the
+    /// caller instead of the platform (tests use this).
+    pub fn resolve_with(
+        config_dir: &Path,
+        backend: KeyBackend,
+    ) -> Result<(Self, KeySource), StoreError> {
         if let Some(text) = std::env::var(KEY_ENV).ok().filter(|v| !v.trim().is_empty()) {
-            return Ok((Self::from_base64(&text)?, KeySource::Env));
+            return match text.trim() {
+                KEYCHAIN_KEYWORD => Self::from_keychain(),
+                "file" => Self::from_default_file(config_dir),
+                _ => Ok((Self::from_base64(&text)?, KeySource::Env)),
+            };
         }
         if let Some(path) = std::env::var_os(KEY_FILE_ENV).filter(|v| !v.is_empty()) {
             let path = PathBuf::from(path);
@@ -89,6 +119,13 @@ impl MasterKey {
             let key = Self::from_base64(&run_key_command(&command)?)?;
             return Ok((key, KeySource::Command));
         }
+        match backend {
+            KeyBackend::Auto | KeyBackend::File => Self::from_default_file(config_dir),
+            KeyBackend::Keychain => Self::from_keychain(),
+        }
+    }
+
+    fn from_default_file(config_dir: &Path) -> Result<(Self, KeySource), StoreError> {
         let path = config_dir.join(KEY_FILE_NAME);
         match read_key_file(&path) {
             Ok(text) => Ok((Self::from_base64(&text)?, KeySource::File(path))),
@@ -100,6 +137,76 @@ impl MasterKey {
             Err(error) => Err(error),
         }
     }
+
+    /// Stores this key in the OS keychain, replacing any entry there.
+    pub fn store_in_keychain(&self) -> Result<(), StoreError> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            use keyring::v1::Entry;
+            Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+                .and_then(|entry| entry.set_password(&self.to_base64()))
+                .map_err(|error| {
+                    StoreError::Key(format!(
+                        "cannot store the master key in the OS keychain: {error}"
+                    ))
+                })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Err(StoreError::Key(
+                "the OS keychain is only used on macOS and Windows".into(),
+            ))
+        }
+    }
+
+    /// Whether the OS keychain currently holds a master key.
+    pub fn keychain_has_key() -> bool {
+        Self::from_keychain().is_ok()
+    }
+
+    /// Reads the key from the OS keychain, creating the entry on first use.
+    /// Only macOS and Windows have a keychain this crate uses; elsewhere the
+    /// key file and the `ARC_MASTER_KEY_CMD` hook (for `secret-tool` and
+    /// friends) are the options.
+    fn from_keychain() -> Result<(Self, KeySource), StoreError> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            use keyring::v1::Entry;
+            let entry = Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|error| {
+                StoreError::Key(format!("the OS keychain is unavailable: {error}"))
+            })?;
+            match entry.get_password() {
+                Ok(text) => Ok((Self::from_base64(&text)?, KeySource::Keychain)),
+                Err(keyring::v1::Error::NoEntry) => {
+                    let key = Self::random()?;
+                    entry.set_password(&key.to_base64()).map_err(|error| {
+                        StoreError::Key(format!(
+                            "cannot store the master key in the OS keychain: {error}"
+                        ))
+                    })?;
+                    Ok((key, KeySource::Keychain))
+                }
+                Err(error) => Err(StoreError::Key(format!(
+                    "cannot read the master key from the OS keychain: {error}"
+                ))),
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Err(StoreError::Key(
+                "the OS keychain is only used on macOS and Windows; use a key file or ARC_MASTER_KEY_CMD".into(),
+            ))
+        }
+    }
+}
+
+/// Where [`MasterKey::resolve_with`] looks when the environment names nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KeyBackend {
+    #[default]
+    Auto,
+    File,
+    Keychain,
 }
 
 impl Drop for MasterKey {
@@ -177,5 +284,30 @@ fn run_key_command(command: &str) -> Result<String, StoreError> {
             Err(error)
         }
         None => Ok(stdout),
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// Writes, reads back and removes the real keychain item; opt in with
+    /// `cargo test -p arc-store keychain -- --ignored`.
+    #[test]
+    #[ignore = "touches the user's login keychain"]
+    fn keychain_round_trip() {
+        keyring::v1::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+            .unwrap()
+            .delete_credential()
+            .ok();
+        let (first, source) = MasterKey::from_keychain().unwrap();
+        assert_eq!(source, KeySource::Keychain);
+        let (second, _) = MasterKey::from_keychain().unwrap();
+        assert_eq!(first.as_bytes(), second.as_bytes());
+        keyring::v1::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+            .unwrap()
+            .delete_credential()
+            .unwrap();
     }
 }

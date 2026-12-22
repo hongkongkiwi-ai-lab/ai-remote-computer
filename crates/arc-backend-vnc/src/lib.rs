@@ -4,13 +4,19 @@
 //! Encodings: Raw, CopyRect, Hextile, Zlib and ZRLE, plus the DesktopSize,
 //! ExtendedDesktopSize, LastRect and ExtendedClipboard pseudo-encodings.
 //! Authentication: None, VNC Authentication (DES) and Apple's Diffie-Hellman
-//! "ARD" user/password scheme (security type 30).
+//! "ARD" user/password scheme (security type 30), over TCP or over TLS negotiated
+//! with VeNCrypt (security type 19) or anonymous TLS (type 18).
 
-mod auth;
-mod client;
-mod decode;
+#[doc(hidden)]
+pub mod auth;
+#[doc(hidden)]
+pub mod client;
+#[doc(hidden)]
+pub mod decode;
 mod keysym;
-mod rfb;
+#[doc(hidden)]
+pub mod rfb;
+mod tls;
 
 #[cfg(test)]
 mod tests;

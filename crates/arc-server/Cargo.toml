@@ -10,7 +10,9 @@ description = "MCP (stdio and Streamable HTTP) and REST front end for ai-remote-
 
 [dependencies]
 arc-core.workspace = true
+arc-ocr.workspace = true
 arc-policy.workspace = true
+arc-ssh.workspace = true
 arc-store.workspace = true
 axum.workspace = true
 base64.workspace = true
@@ -22,6 +24,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 
 [dev-dependencies]
 async-trait.workspace = true

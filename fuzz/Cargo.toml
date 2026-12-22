@@ -1,0 +1,108 @@
+[package]
+name = "arc-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arc-backend-vnc = { path = "../crates/arc-backend-vnc" }
+arc-core = { path = "../crates/arc-core" }
+arc-ocr = { path = "../crates/arc-ocr" }
+arc-policy = { path = "../crates/arc-policy" }
+arc-ssh = { path = "../crates/arc-ssh" }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "rt"] }
+
+# Its own workspace root, so the main workspace's `cargo fmt --all` and
+# `clippy --workspace` do not see the nightly-only fuzz targets.
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+
+[[bin]]
+name = "approval_decision"
+path = "fuzz_targets/approval_decision.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "coords_parse"
+path = "fuzz_targets/coords_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ocr_find"
+path = "fuzz_targets/ocr_find.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_paths"
+path = "fuzz_targets/ssh_paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vnc_cut_text"
+path = "fuzz_targets/vnc_cut_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vnc_hextile"
+path = "fuzz_targets/vnc_hextile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vnc_handshake"
+path = "fuzz_targets/vnc_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vnc_pixel_format"
+path = "fuzz_targets/vnc_pixel_format.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vnc_raw"
+path = "fuzz_targets/vnc_raw.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vnc_update"
+path = "fuzz_targets/vnc_update.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vnc_zrle"
+path = "fuzz_targets/vnc_zrle.rs"
+test = false
+doc = false
+bench = false

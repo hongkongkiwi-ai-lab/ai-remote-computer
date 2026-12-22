@@ -18,9 +18,8 @@ use async_trait::async_trait;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::net::tcp::OwnedWriteHalf;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 
@@ -35,6 +34,7 @@ use crate::rfb::{
     MSG_BELL, MSG_FRAMEBUFFER_UPDATE, MSG_SERVER_CUT_TEXT, MSG_SET_COLOUR_MAP_ENTRIES, PixelFormat,
     Reader,
 };
+use crate::tls;
 
 /// Longest wait for the remote to deliver a complete frame after a request.
 const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
@@ -45,27 +45,27 @@ const ADVERTISED_CLIPBOARD_MAX: u32 = 1 << 20;
 /// Wheel notches accepted in one input batch.
 const MAX_WHEEL_NOTCHES: i32 = 200;
 
-struct Shared {
-    fb: Mutex<Framebuffer>,
+pub struct Shared {
+    pub fb: Mutex<Framebuffer>,
     /// Bumped for every published frame.
-    generation: watch::Sender<u64>,
+    pub generation: watch::Sender<u64>,
     /// Bumped whenever a FramebufferUpdate finishes.
-    updates: watch::Sender<u64>,
-    clipboard: watch::Sender<Option<Arc<String>>>,
+    pub updates: watch::Sender<u64>,
+    pub clipboard: watch::Sender<Option<Arc<String>>>,
     /// `Some` once the connection has ended.
-    closed: watch::Sender<Option<Error>>,
-    clipboard_caps: Mutex<ClipboardCaps>,
-    writer: AsyncMutex<Option<OwnedWriteHalf>>,
+    pub closed: watch::Sender<Option<Error>>,
+    pub clipboard_caps: Mutex<ClipboardCaps>,
+    pub writer: AsyncMutex<Option<BoxWriter>>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-struct ClipboardCaps {
+pub struct ClipboardCaps {
     /// The server answered our advertisement, so it speaks the extended format.
     supported: bool,
     text: bool,
 }
 
-struct Framebuffer {
+pub struct Framebuffer {
     width: u32,
     height: u32,
     /// Pixels being decoded into; swapped with the published frame after every update.
@@ -81,7 +81,7 @@ struct Framebuffer {
 }
 
 impl Framebuffer {
-    fn new(width: u32, height: u32) -> Result<Self> {
+    pub fn new(width: u32, height: u32) -> Result<Self> {
         let blank: Arc<[u8]> = Arc::from(vec![0u8; buffer_len(width, height)?]);
         Ok(Self {
             width,
@@ -280,7 +280,7 @@ impl Shared {
         Ok(true)
     }
 
-    async fn handle_update<R: AsyncReadExt + Unpin>(
+    pub async fn handle_update<R: AsyncReadExt + Unpin>(
         &self,
         reader: &mut Reader<R>,
         streams: &mut ZlibStreams,
@@ -433,7 +433,7 @@ impl Shared {
         Ok(())
     }
 
-    async fn handle_cut_text<R: AsyncReadExt + Unpin>(
+    pub async fn handle_cut_text<R: AsyncReadExt + Unpin>(
         &self,
         reader: &mut Reader<R>,
         body: &mut Vec<u8>,
@@ -541,15 +541,15 @@ fn inflate(
     Ok(())
 }
 
-struct ZlibStreams {
-    zlib: Option<Decompress>,
-    zrle: Option<Decompress>,
+pub struct ZlibStreams {
+    pub zlib: Option<Decompress>,
+    pub zrle: Option<Decompress>,
 }
 
-struct Scratch {
-    rect: Vec<u8>,
-    wire: Vec<u8>,
-    plain: Vec<u8>,
+pub struct Scratch {
+    pub rect: Vec<u8>,
+    pub wire: Vec<u8>,
+    pub plain: Vec<u8>,
 }
 
 async fn read_messages<R: AsyncReadExt + Unpin>(
@@ -615,6 +615,7 @@ pub struct VncBackend {
     port: u16,
     protocol: Protocol,
     security: SecurityPreference,
+    tls: tls::Settings,
     username: Option<String>,
     password: Option<SecretString>,
     shared: Arc<Shared>,
@@ -633,12 +634,18 @@ impl VncBackend {
             Some(value) => SecurityPreference::parse(value)?,
             None => SecurityPreference::Auto,
         };
+        let tls = tls::Settings::parse(
+            endpoint.option("tls"),
+            endpoint.option("tls-verify"),
+            endpoint.option("tls-pin"),
+        )?;
         let blank: Arc<[u8]> = Arc::from(vec![0u8; 0]);
         Ok(Self {
             host: endpoint.host.clone(),
             port,
             protocol: endpoint.protocol,
             security,
+            tls,
             username: endpoint.username.clone(),
             password: endpoint.password.clone(),
             shared: Arc::new(Shared {
@@ -679,18 +686,22 @@ impl VncBackend {
         *self.shared.writer.lock().await = None;
     }
 
-    async fn connect_once(&self) -> Result<()> {
-        self.teardown().await;
-        let _ = self.shared.closed.send_replace(None);
+    async fn open_socket(&self) -> Result<TcpStream> {
         let stream = TcpStream::connect((self.host.as_str(), self.port))
             .await
             .map_err(|e| {
                 Error::ConnectionClosed(format!("cannot reach {}:{}: {e}", self.host, self.port))
             })?;
         let _ = stream.set_nodelay(true);
+        Ok(stream)
+    }
+
+    /// The plain handshake, unchanged for `tls=off`.
+    async fn plain_handshake(&self, stream: TcpStream) -> Result<Connected> {
         let (read, write) = stream.into_split();
+        let read: BoxReader = Box::new(read);
         let mut reader = Reader::new(read);
-        let mut writer = write;
+        let mut writer: BoxWriter = Box::new(write);
 
         let mut hello = [0u8; 12];
         reader.exact(&mut hello).await?;
@@ -716,6 +727,60 @@ impl VncBackend {
         writer.flush().await.map_err(Error::from_io)?;
 
         let init = read_server_init(&mut reader).await?;
+        Ok(Connected {
+            reader,
+            writer,
+            version,
+            method: method.name().to_string(),
+            certificate: None,
+            init,
+        })
+    }
+
+    /// Connects and runs the security handshake. With `tls=auto`, a server whose TLS
+    /// this client cannot use gets a second connection without TLS.
+    async fn connect_handshake(&self) -> Result<Connected> {
+        let mut settings = self.tls;
+        loop {
+            let stream = self.open_socket().await?;
+            if settings.mode == tls::Mode::Off {
+                return self.plain_handshake(stream).await;
+            }
+            match tls::handshake(
+                stream,
+                settings,
+                &self.host,
+                self.port,
+                self.username.as_deref(),
+                self.password.as_ref(),
+                self.security,
+            )
+            .await
+            {
+                Ok(connected) => return Ok(connected),
+                Err(tls::Stopped::Failed(error)) => return Err(error),
+                Err(tls::Stopped::Unusable(reason)) => {
+                    tracing::warn!(
+                        "the server offers TLS this client cannot use ({reason}); connecting without TLS"
+                    );
+                    settings.mode = tls::Mode::Off;
+                }
+            }
+        }
+    }
+
+    async fn connect_once(&self) -> Result<()> {
+        self.teardown().await;
+        let _ = self.shared.closed.send_replace(None);
+        let connected = self.connect_handshake().await?;
+        let Connected {
+            reader,
+            writer,
+            version,
+            method,
+            certificate,
+            init,
+        } = connected;
         if init.width == 0
             || init.height == 0
             || u64::from(init.width) * u64::from(init.height) > MAX_FRAMEBUFFER_PIXELS
@@ -731,12 +796,16 @@ impl VncBackend {
             .description
             .lock()
             .map_err(|_| Error::Backend("description lock poisoned".into()))? = format!(
-            "{}://{}:{} (RFB {}, {})",
+            "{}://{}:{} (RFB {}, {}{})",
             self.protocol,
             self.host,
             self.port,
             version.label(),
-            method.name()
+            method,
+            certificate
+                .as_ref()
+                .map(|certificate| format!(", TLS {}", certificate.label()))
+                .unwrap_or_default()
         );
         *self.shared.writer.lock().await = Some(writer);
 
@@ -958,12 +1027,30 @@ fn clipboard_provide_payload(text: &str) -> Result<Vec<u8>> {
     Ok(payload)
 }
 
-struct ServerInit {
-    width: u32,
-    height: u32,
+/// The session's byte streams: TCP, or TLS over it.
+pub(crate) type BoxReader = Box<dyn AsyncRead + Unpin + Send>;
+pub(crate) type BoxWriter = Box<dyn AsyncWrite + Unpin + Send>;
+
+/// A finished security handshake: the streams the session runs on and how to describe it.
+pub(crate) struct Connected {
+    pub(crate) reader: Reader<BoxReader>,
+    pub(crate) writer: BoxWriter,
+    pub(crate) version: RfbVersion,
+    /// The authentication step, and the TLS kind when the session runs over TLS.
+    pub(crate) method: String,
+    /// The server's certificate when the session runs over TLS.
+    pub(crate) certificate: Option<tls::Certificate>,
+    pub(crate) init: ServerInit,
 }
 
-async fn read_server_init<R: AsyncReadExt + Unpin>(reader: &mut Reader<R>) -> Result<ServerInit> {
+pub struct ServerInit {
+    pub width: u32,
+    pub height: u32,
+}
+
+pub async fn read_server_init<R: AsyncReadExt + Unpin>(
+    reader: &mut Reader<R>,
+) -> Result<ServerInit> {
     let width = reader.u16().await?;
     let height = reader.u16().await?;
     let mut format = [0u8; 16];
@@ -976,6 +1063,37 @@ async fn read_server_init<R: AsyncReadExt + Unpin>(reader: &mut Reader<R>) -> Re
         width: u32::from(width),
         height: u32::from(height),
     })
+}
+
+/// Agrees on the RFB version: the server's greeting, then ours.
+pub(crate) async fn exchange_version<R, W>(
+    reader: &mut Reader<R>,
+    writer: &mut W,
+) -> Result<RfbVersion>
+where
+    R: AsyncReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    let mut hello = [0u8; 12];
+    reader.exact(&mut hello).await?;
+    let version = RfbVersion::parse(&hello)?;
+    writer
+        .write_all(version.greeting())
+        .await
+        .map_err(Error::from_io)?;
+    writer.flush().await.map_err(Error::from_io)?;
+    Ok(version)
+}
+
+/// ClientInit, asking for a session shared with other viewers, then ServerInit.
+pub(crate) async fn client_init<R, W>(reader: &mut Reader<R>, writer: &mut W) -> Result<ServerInit>
+where
+    R: AsyncReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    writer.write_all(&[1]).await.map_err(Error::from_io)?;
+    writer.flush().await.map_err(Error::from_io)?;
+    read_server_init(reader).await
 }
 
 #[async_trait]
@@ -1062,6 +1180,8 @@ impl SessionBackend for VncBackend {
     async fn displays(&self) -> Result<Vec<DisplayInfo>> {
         let fb = self.shared.lock_fb()?;
         Ok(vec![DisplayInfo {
+            x: 0,
+            y: 0,
             id: 0,
             width: fb.width,
             height: fb.height,

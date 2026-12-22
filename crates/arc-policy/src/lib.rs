@@ -46,16 +46,22 @@ pub enum Capability {
     Displays,
     /// Close or reconnect sessions.
     Manage,
+    /// Run commands on the device over its SSH companion.
+    Terminal,
+    /// Copy files to and from the device over SSH.
+    FileTransfer,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 6] = [
+    pub const ALL: [Capability; 8] = [
         Capability::Connect,
         Capability::Screenshot,
         Capability::Input,
         Capability::Clipboard,
         Capability::Displays,
         Capability::Manage,
+        Capability::Terminal,
+        Capability::FileTransfer,
     ];
 }
 
@@ -73,6 +79,32 @@ pub struct Policy {
     /// Decision for agents that are not listed.
     pub default: Decision,
     pub agents: BTreeMap<String, AgentRule>,
+    /// Capabilities that need a human approval (a call to `approval.url`)
+    /// before they run, for agents without their own list.
+    pub require_approval: Vec<Capability>,
+    /// The approval endpoint. Without it, a required approval is refused.
+    pub approval: Option<ApprovalConfig>,
+}
+
+/// An HTTP endpoint that decides whether a destructive action may run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApprovalConfig {
+    pub url: String,
+    /// Seconds to wait for the answer; a timeout is a refusal.
+    pub timeout_s: u64,
+    /// Extra request headers, e.g. an authorization token.
+    pub headers: BTreeMap<String, String>,
+}
+
+impl Default for ApprovalConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            timeout_s: 30,
+            headers: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +113,9 @@ pub struct AgentRule {
     /// Allowed device names, with `*` and `?` wildcards. `None` means every device.
     pub devices: Option<Vec<String>>,
     pub deny: Vec<Capability>,
+    /// Capabilities that need a human approval before they run; replaces the
+    /// policy-wide `require_approval` list for this agent.
+    pub require_approval: Vec<Capability>,
 }
 
 /// Why a request was refused.
@@ -101,6 +136,8 @@ impl std::fmt::Display for Denial {
 pub struct AgentAccess {
     pub devices: Option<Vec<String>>,
     pub denied: Vec<Capability>,
+    /// Capabilities that wait for `Policy::approve` before running.
+    pub approval: Vec<Capability>,
 }
 
 impl AgentAccess {
@@ -117,7 +154,27 @@ impl AgentAccess {
 
 impl Policy {
     pub fn from_toml(text: &str) -> Result<Self, PolicyError> {
-        toml::from_str(text).map_err(|e| PolicyError::Parse(e.to_string()))
+        let policy: Policy = toml::from_str(text).map_err(|e| PolicyError::Parse(e.to_string()))?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Checks what deserialisation cannot: the approval endpoint.
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if let Some(approval) = &self.approval {
+            if !approval_url_is_allowed(&approval.url) {
+                return Err(PolicyError::Parse(
+                    "[approval] url must be https, or http on a loopback address, and carry no user information"
+                        .into(),
+                ));
+            }
+            if approval.timeout_s == 0 || approval.timeout_s > 600 {
+                return Err(PolicyError::Parse(
+                    "[approval] timeout_s must be between 1 and 600".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self, PolicyError> {
@@ -135,15 +192,18 @@ impl Policy {
             Some(rule) => AgentAccess {
                 devices: rule.devices.clone().filter(|d| !d.is_empty()),
                 denied: rule.deny.clone(),
+                approval: rule.require_approval.clone(),
             },
             None => match self.default {
                 Decision::Allow => AgentAccess {
                     devices: None,
                     denied: Vec::new(),
+                    approval: self.require_approval.clone(),
                 },
                 Decision::Deny => AgentAccess {
                     devices: Some(Vec::new()),
                     denied: Capability::ALL.to_vec(),
+                    approval: Vec::new(),
                 },
             },
         }
@@ -193,6 +253,32 @@ impl Policy {
     }
 }
 
+/// `https://` anywhere, or `http://` when the host is `localhost` or a loopback
+/// address. Approval requests carry the arguments of the action, so plain HTTP
+/// is only for a reviewer on the same machine.
+fn approval_url_is_allowed(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    let loopback = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    match scheme {
+        "https" => !host.is_empty(),
+        "http" => loopback,
+        _ => false,
+    }
+}
+
 fn capability_lower(capability: Capability) -> &'static str {
     match capability {
         Capability::Connect => "connect",
@@ -201,6 +287,54 @@ fn capability_lower(capability: Capability) -> &'static str {
         Capability::Clipboard => "clipboard",
         Capability::Displays => "displays",
         Capability::Manage => "manage",
+        Capability::Terminal => "terminal",
+        Capability::FileTransfer => "file transfer",
+    }
+}
+
+/// What an approval endpoint is asked about one action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequest<'a> {
+    pub agent: &'a str,
+    pub device: &'a str,
+    pub capability: Capability,
+    /// What the action would do, for a human to read.
+    pub summary: &'a str,
+}
+
+/// An approval endpoint's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalDecision {
+    Allow,
+    Deny,
+}
+
+impl ApprovalDecision {
+    /// Reads the JSON body of an approval response: `{"decision": "allow"}`,
+    /// `{"approve": true}` and `{"allow": true}` are all accepted. When the
+    /// body says both yes and no, the no wins.
+    pub fn parse(body: &serde_json::Value) -> Option<Self> {
+        let flag = |key: &str| body.get(key).and_then(serde_json::Value::as_bool);
+        let fields = ["approve", "allow", "approved"];
+        let decision = body
+            .get("decision")
+            .and_then(serde_json::Value::as_str)
+            .map(|decision| match decision.to_ascii_lowercase().as_str() {
+                "allow" | "approve" | "approved" | "yes" => Some(ApprovalDecision::Allow),
+                "deny" | "reject" | "denied" | "no" => Some(ApprovalDecision::Deny),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let yes = fields.iter().any(|key| flag(key) == Some(true));
+        let no = fields.iter().any(|key| flag(key) == Some(false));
+        if no || decision == Some(ApprovalDecision::Deny) {
+            return Some(ApprovalDecision::Deny);
+        }
+        if yes || decision == Some(ApprovalDecision::Allow) {
+            return Some(ApprovalDecision::Allow);
+        }
+        None
     }
 }
 
@@ -291,5 +425,108 @@ devices = []
         assert!(!glob_match("h?st", "heist"));
         assert!(!glob_match("office-*", "home-pc"));
         assert!(!glob_match("nas", "nas2"));
+    }
+
+    #[test]
+    fn approvals_come_from_the_agent_or_the_policy_default() {
+        let policy = Policy::from_toml(
+            r#"
+require_approval = ["input", "terminal"]
+default = "allow"
+
+[approval]
+url = "https://approvals.example/decide"
+timeout_s = 5
+
+[approval.headers]
+Authorization = "Bearer x"
+
+[agents.bold]
+require_approval = []
+
+[agents.cautious]
+require_approval = ["input", "clipboard", "file_transfer"]
+"#,
+        )
+        .unwrap();
+        let approval = policy.approval.as_ref().expect("approval endpoint");
+        assert_eq!(approval.timeout_s, 5);
+        assert_eq!(approval.headers["Authorization"], "Bearer x");
+        assert_eq!(
+            policy.access("someone").approval,
+            [Capability::Input, Capability::Terminal]
+        );
+        assert!(policy.access("bold").approval.is_empty());
+        assert_eq!(
+            policy.access("cautious").approval,
+            [
+                Capability::Input,
+                Capability::Clipboard,
+                Capability::FileTransfer
+            ]
+        );
+        assert!(
+            Policy::from_toml("[approval]\ntimeout_s = 3\n").is_err(),
+            "the endpoint needs a url"
+        );
+        assert!(Policy::from_toml("[approval]\nurl = \"https://x\"\nbogus = 1\n").is_err());
+    }
+
+    #[test]
+    fn approval_urls_need_https_unless_loopback() {
+        for allowed in [
+            "https://reviews.example.com/decide",
+            "http://127.0.0.1:9000/decide",
+            "http://localhost:9000/decide",
+            "http://[::1]:9000/decide",
+        ] {
+            assert!(
+                Policy::from_toml(&format!("[approval]\nurl = \"{allowed}\"\n")).is_ok(),
+                "{allowed}"
+            );
+        }
+        for refused in [
+            "http://reviews.example.com/decide",
+            "ftp://127.0.0.1/decide",
+            "https://user:pass@reviews.example.com/decide",
+            "reviews.example.com/decide",
+        ] {
+            assert!(
+                Policy::from_toml(&format!("[approval]\nurl = \"{refused}\"\n")).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn approval_decisions_parse_common_shapes() {
+        use serde_json::json;
+        assert_eq!(
+            ApprovalDecision::parse(&json!({"decision": "allow"})),
+            Some(ApprovalDecision::Allow)
+        );
+        assert_eq!(
+            ApprovalDecision::parse(&json!({"decision": "Deny"})),
+            Some(ApprovalDecision::Deny)
+        );
+        assert_eq!(
+            ApprovalDecision::parse(&json!({"approve": true})),
+            Some(ApprovalDecision::Allow)
+        );
+        assert_eq!(
+            ApprovalDecision::parse(&json!({"allow": false})),
+            Some(ApprovalDecision::Deny)
+        );
+        assert_eq!(
+            ApprovalDecision::parse(&json!({"approved": true})),
+            Some(ApprovalDecision::Allow)
+        );
+        // When the answer says both, the no wins.
+        assert_eq!(
+            ApprovalDecision::parse(&json!({"decision": "deny", "approve": true})),
+            Some(ApprovalDecision::Deny)
+        );
+        assert_eq!(ApprovalDecision::parse(&json!({"error": "who?"})), None);
+        assert_eq!(ApprovalDecision::parse(&json!("allow")), None);
     }
 }

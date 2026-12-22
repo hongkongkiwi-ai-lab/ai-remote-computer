@@ -54,7 +54,7 @@ pub(crate) const MAX_RECT_BYTES: usize = 256 << 20;
 pub(crate) const MAX_FRAMEBUFFER_PIXELS: u64 = 8192 * 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PixelFormat {
+pub struct PixelFormat {
     pub bits_per_pixel: u8,
     pub depth: u8,
     pub big_endian: bool,
@@ -71,7 +71,7 @@ pub(crate) struct PixelFormat {
 /// endian, red in bits 0-7, green 8-15, blue 16-23. On the wire a pixel is
 /// `[R, G, B, pad]`, which lets Raw rectangles be copied almost verbatim into
 /// an RGBA framebuffer, and a ZRLE `CPIXEL` is exactly `[R, G, B]`.
-pub(crate) const CLIENT_FORMAT: PixelFormat = PixelFormat {
+pub const CLIENT_FORMAT: PixelFormat = PixelFormat {
     bits_per_pixel: 32,
     depth: 24,
     big_endian: false,
@@ -85,7 +85,7 @@ pub(crate) const CLIENT_FORMAT: PixelFormat = PixelFormat {
 };
 
 impl PixelFormat {
-    pub(crate) fn parse(b: [u8; 16]) -> Result<Self> {
+    pub fn parse(b: [u8; 16]) -> Result<Self> {
         let bpp = b[0];
         let depth = b[1];
         if !matches!(bpp, 8 | 16 | 32) || depth == 0 || depth > bpp {
@@ -107,7 +107,7 @@ impl PixelFormat {
         })
     }
 
-    pub(crate) fn encode(&self) -> [u8; 16] {
+    pub fn encode(&self) -> [u8; 16] {
         let mut out = [0u8; 16];
         out[0] = self.bits_per_pixel;
         out[1] = self.depth;
@@ -122,7 +122,7 @@ impl PixelFormat {
         out
     }
 
-    pub(crate) fn bytes_per_pixel(self) -> usize {
+    pub fn bytes_per_pixel(self) -> usize {
         usize::from(self.bits_per_pixel).div_ceil(8)
     }
 
@@ -139,7 +139,7 @@ impl PixelFormat {
     }
 
     /// Bytes per pixel as used by a `CPIXEL` (ZRLE) in this format.
-    pub(crate) fn bytes_per_cpixel(self) -> usize {
+    pub fn bytes_per_cpixel(self) -> usize {
         if self.compact() {
             3
         } else {
@@ -148,7 +148,7 @@ impl PixelFormat {
     }
 
     /// Converts a `PIXEL` (wire order) or a `CPIXEL` to RGBA.
-    pub(crate) fn to_rgba(self, pixel: &[u8]) -> [u8; 4] {
+    pub fn to_rgba(self, pixel: &[u8]) -> [u8; 4] {
         if self == CLIENT_FORMAT && pixel.len() >= 3 {
             return [pixel[0], pixel[1], pixel[2], 255];
         }
@@ -190,7 +190,8 @@ impl PixelFormat {
             if max == 0 {
                 0
             } else {
-                (((value >> shift) & u32::from(max)) * 255 / u32::from(max)) as u8
+                (((value.wrapping_shr(u32::from(shift))) & u32::from(max)) * 255 / u32::from(max))
+                    as u8
             }
         };
         [
@@ -203,14 +204,14 @@ impl PixelFormat {
 }
 
 /// Sequential big-endian reader with arc error mapping.
-pub(crate) struct Reader<R> {
+pub struct Reader<R> {
     inner: R,
     /// Bytes handed back by [`Reader::unread`], returned before fresh data.
     pushed_back: Vec<u8>,
 }
 
 impl<R> Reader<R> {
-    pub(crate) fn new(inner: R) -> Self {
+    pub fn new(inner: R) -> Self {
         Self {
             inner,
             pushed_back: Vec::new(),
@@ -414,6 +415,15 @@ mod tests {
         assert_eq!(rgb565_le.to_rgba(&[0x00, 0xF8]), [255, 0, 0, 255]);
         assert_eq!(rgb565_le.bytes_per_cpixel(), 2);
         assert_eq!(CLIENT_FORMAT.bytes_per_cpixel(), 3);
+    }
+
+    #[test]
+    fn pixel_conversion_tolerates_a_shift_past_the_pixel() {
+        // Red-shift is 200; found by the `vnc_pixel_format` fuzz target.
+        let wire = [32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 200, 8, 16, 0, 0, 0];
+        let format = PixelFormat::parse(wire).unwrap();
+        // The shift wraps, as it always did in release builds.
+        assert_eq!(format.to_rgba(&[1, 2, 3, 4]), [2, 2, 3, 255]);
     }
 
     #[test]

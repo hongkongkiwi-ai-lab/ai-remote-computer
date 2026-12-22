@@ -29,6 +29,9 @@ pub struct BackendCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DisplayInfo {
     pub id: u32,
+    /// Where the display starts inside the frame.
+    pub x: u32,
+    pub y: u32,
     pub width: u32,
     pub height: u32,
     pub name: String,

@@ -6,11 +6,15 @@
 //! `arc-policy` decides which devices and capabilities each agent may use.
 
 mod app;
+mod approval;
+mod audit;
 mod auth;
 mod mcp;
 mod rest;
 
-pub use app::{Agent, App};
+pub use app::{Agent, App, ChangeReport, FoundText, TextMatch, TextMatches, frame_with_marks};
+pub use approval::Refusal;
+pub use audit::{AuditEntry, AuditLog};
 pub use auth::{TokenEntry, Tokens};
 pub use mcp::ArcMcp;
-pub use rest::router;
+pub use rest::{DEFAULT_RATE_LIMIT, router};

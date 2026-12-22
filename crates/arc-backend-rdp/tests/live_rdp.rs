@@ -8,8 +8,13 @@
 //! ```
 //!
 //! xrdp starts an Xorg session for `tester` with a terminal on a blue root.
-//! The test waits for that desktop, then types into the terminal with Unicode
-//! key events and waits for the screen to change.
+//! The test waits for the desktop, then types into the terminal with Unicode
+//! key events, waits for the screen to change and clears it with a hotkey.
+//!
+//! xrdp negotiates TLS security only and does not implement NLA (CredSSP); that
+//! path, and the logon error a Windows server sends after a wrong password,
+//! need a Windows machine. xrdp itself shows an error dialog and keeps the
+//! session, which `arc` cannot tell apart without OCR.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -99,6 +104,11 @@ async fn type_and_expect_change(session: &SessionHandle, text: &str) {
 #[tokio::test]
 #[ignore = "needs an RDP server; see the module documentation"]
 async fn live_rdp_shows_the_desktop_and_accepts_typing() {
+    // `RUST_LOG=ironrdp=debug` shows the connection sequence.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
     let address = std::env::var("ARC_TEST_RDP").expect("set ARC_TEST_RDP=host:port");
     let password = std::env::var("ARC_TEST_RDP_PASSWORD").expect("set ARC_TEST_RDP_PASSWORD");
     let username = std::env::var("ARC_TEST_RDP_USER").unwrap_or_else(|_| "tester".into());
@@ -113,6 +123,7 @@ async fn live_rdp_shows_the_desktop_and_accepts_typing() {
     let mut registry = BackendRegistry::new();
     registry.register(Arc::new(RdpFactory), &[]);
     let sessions = Arc::new(SessionManager::new(Arc::new(registry)));
+
     let session = tokio::time::timeout(Duration::from_secs(60), sessions.connect(endpoint))
         .await
         .expect("connects in time")

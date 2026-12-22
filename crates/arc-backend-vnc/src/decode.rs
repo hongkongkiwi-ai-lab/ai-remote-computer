@@ -17,7 +17,7 @@ fn truncated(what: &str) -> Error {
 }
 
 /// A rectangle-sized RGBA buffer with bounds-checked pixel writes.
-pub(crate) struct RectSink<'a> {
+pub struct RectSink<'a> {
     out: &'a mut [u8],
     width: usize,
     height: usize,
@@ -26,12 +26,7 @@ pub(crate) struct RectSink<'a> {
 }
 
 impl<'a> RectSink<'a> {
-    pub(crate) fn new(
-        out: &'a mut [u8],
-        width: usize,
-        height: usize,
-        fmt: PixelFormat,
-    ) -> Result<Self> {
+    pub fn new(out: &'a mut [u8], width: usize, height: usize, fmt: PixelFormat) -> Result<Self> {
         if width == 0 || height == 0 || out.len() != width * height * 4 {
             return Err(Error::Protocol(format!(
                 "cannot decode a {width}x{height} rectangle into a {}-byte buffer",
@@ -76,7 +71,7 @@ impl<'a> RectSink<'a> {
 }
 
 /// Converts wire pixels already in memory (Raw or Zlib decoded) to RGBA.
-pub(crate) fn raw_from_slice(src: &[u8], out: &mut [u8], fmt: PixelFormat) -> Result<()> {
+pub fn raw_from_slice(src: &[u8], out: &mut [u8], fmt: PixelFormat) -> Result<()> {
     let bpp = fmt.bytes_per_pixel();
     if src.len() < out.len() / 4 * bpp {
         return Err(truncated("raw"));
@@ -105,7 +100,7 @@ pub(crate) fn raw_from_slice(src: &[u8], out: &mut [u8], fmt: PixelFormat) -> Re
 }
 
 /// Raw encoding read straight from the stream.
-pub(crate) async fn raw_from_stream<R: AsyncReadExt + Unpin>(
+pub async fn raw_from_stream<R: AsyncReadExt + Unpin>(
     reader: &mut Reader<R>,
     out: &mut [u8],
     fmt: PixelFormat,
@@ -138,7 +133,7 @@ pub(crate) async fn raw_from_stream<R: AsyncReadExt + Unpin>(
 }
 
 /// Hextile (RFC 6143 §7.7.4): 16x16 tiles of background plus sub-rectangles.
-pub(crate) async fn hextile<R: AsyncReadExt + Unpin>(
+pub async fn hextile<R: AsyncReadExt + Unpin>(
     reader: &mut Reader<R>,
     sink: &mut RectSink<'_>,
     fmt: PixelFormat,
@@ -245,7 +240,7 @@ fn write_run(
 
 /// ZRLE (RFC 6143 §7.7.6): 64x64 tiles of zlib-compressed palette / RLE data.
 /// `src` is one rectangle's inflated bytes.
-pub(crate) fn zrle(mut src: &[u8], sink: &mut RectSink<'_>, fmt: PixelFormat) -> Result<()> {
+pub fn zrle(mut src: &[u8], sink: &mut RectSink<'_>, fmt: PixelFormat) -> Result<()> {
     let cpx = fmt.bytes_per_cpixel();
     let mut palette = vec![0u8; 128 * cpx];
     for ty in 0..sink.height.div_ceil(64) {

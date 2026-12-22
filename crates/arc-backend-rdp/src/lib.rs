@@ -11,8 +11,9 @@ mod keys;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use arc_core::Protocol;
 use arc_core::SecretString;
@@ -32,14 +33,17 @@ use ironrdp::client::rdp::{
 };
 use ironrdp::cliprdr::backend::ClipboardMessage;
 use ironrdp::cliprdr::pdu::{ClipboardFormat, ClipboardFormatId};
-use ironrdp::connector::ConnectorError;
+use ironrdp::connector::{ConnectorError, ConnectorErrorKind};
 use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp::pdu::input::mouse::{MousePdu, PointerFlags};
 use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp::pdu::rdp::session_info::LogonErrorNotificationType;
 use keys::{Plan, Scan};
 use smallvec::SmallVec;
 use tokio::sync::{mpsc, watch};
 
+/// How soon after a successful connection a server-initiated disconnect counts as a refused logon.
+const LOGON_DROP_WINDOW: Duration = Duration::from_secs(10);
 /// Computer name sent to the server (GCC allows 16 characters).
 const CLIENT_NAME: &str = "ARC-GATEWAY";
 /// How long the first frame may take after the connection attempt starts.
@@ -163,6 +167,12 @@ struct Shared {
     description: Mutex<String>,
     /// The session's input queue, present while a connection is being driven.
     input: Mutex<Option<RdpInputSender>>,
+    /// When the server declared the session active; reset on every reconnect.
+    connected_at: Mutex<Option<Instant>>,
+    /// The last logon error the server reported, formatted.
+    logon_error: Mutex<Option<String>>,
+    /// Whether any input was sent, which rules out "dropped right after logon".
+    input_sent: AtomicBool,
 }
 
 impl Shared {
@@ -174,6 +184,9 @@ impl Shared {
             state: watch::channel(RdpState::Connecting).0,
             description: Mutex::new(String::new()),
             input: Mutex::new(None),
+            connected_at: Mutex::new(None),
+            logon_error: Mutex::new(None),
+            input_sent: AtomicBool::new(false),
         }
     }
 
@@ -225,6 +238,8 @@ pub struct RdpBackend {
     domain: Option<String>,
     password: SecretString,
     strict_tls: bool,
+    /// Windows keyboard layout identifier (KLID) advertised to the server.
+    keyboard_layout: Option<u32>,
     /// Desktop size requested through Display Control when both are set.
     desktop: Option<(u16, u16)>,
     shared: Arc<Shared>,
@@ -348,6 +363,10 @@ impl RdpBackend {
             domain: endpoint.option("domain").map(str::to_string),
             password,
             strict_tls,
+            keyboard_layout: match endpoint.option("layout") {
+                Some(value) => Some(parse_layout(value)?),
+                None => None,
+            },
             desktop,
             shared: Arc::new(Shared::new()),
             pending_paste: Arc::new(Mutex::new(None)),
@@ -376,6 +395,9 @@ impl RdpBackend {
             .with_clipboard(ClipboardType::Enable);
         if let Some(domain) = &self.domain {
             builder = builder.with_domain(domain.clone());
+        }
+        if let Some(layout) = self.keyboard_layout {
+            builder = builder.with_keyboard_layout(layout);
         }
         if self.strict_tls {
             builder =
@@ -637,6 +659,7 @@ impl RdpBackend {
     }
 
     async fn send(&self, events: Vec<FastPathInputEvent>) -> Result<()> {
+        self.shared.input_sent.store(true, Ordering::SeqCst);
         // One fast-path PDU carries at most 255 events.
         for chunk in events.chunks(64) {
             let mut batch: SmallVec<[FastPathInputEvent; 2]> = SmallVec::new();
@@ -647,6 +670,23 @@ impl RdpBackend {
         }
         Ok(())
     }
+}
+
+/// Parses a keyboard layout id given as decimal (`1033`) or hex (`0x0409`).
+fn parse_layout(value: &str) -> Result<u32> {
+    let value = value.trim();
+    let parsed = match value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => value.parse::<u32>(),
+    };
+    parsed.map_err(|_| {
+        Error::InvalidArgument(format!(
+            "rdp option layout must be a decimal or 0x-prefixed number, got {value:?}"
+        ))
+    })
 }
 
 fn button_bit(button: PointerButton) -> u8 {
@@ -673,22 +713,86 @@ impl RdpState {
     }
 }
 
-/// Connection failures that are about credentials rather than the network.
-fn classify(error: &ConnectorError) -> Error {
-    let debug = format!("{error:?}");
-    let text = debug.to_lowercase();
-    const CREDENTIAL_HINTS: [&str; 5] = [
-        "logon",
-        "credential",
-        "password",
-        "account",
-        "access denied",
-    ];
-    if CREDENTIAL_HINTS.iter().any(|hint| text.contains(hint)) {
-        Error::AuthFailed(debug)
-    } else {
-        Error::ConnectionClosed(format!("RDP connection failed: {debug}"))
+/// A server that accepts the connection and then drops it within seconds, before
+/// any input, has almost always refused the logon: some servers (xrdp) close the
+/// session instead of sending a logon error.
+fn with_logon_verdict(shared: &Shared, error: Error) -> Error {
+    let seconds_since_logon = lock(&shared.connected_at, "connected-at")
+        .ok()
+        .and_then(|at| at.map(|at| at.elapsed()));
+    let drop = matches!(seconds_since_logon, Some(elapsed) if elapsed < LOGON_DROP_WINDOW);
+    if drop && error.is_disconnect() && !shared.input_sent.load(Ordering::SeqCst) {
+        let detail = lock(&shared.logon_error, "logon error")
+            .ok()
+            .and_then(|info| info.clone());
+        let seconds = seconds_since_logon.map_or(0, |elapsed| elapsed.as_secs());
+        let reason = match detail {
+            Some(detail) => {
+                format!("the server ended the session {seconds}s after logon: {detail}")
+            }
+            None => format!(
+                "the server ended the session {seconds}s after logon without any input; the credentials were probably refused"
+            ),
+        };
+        return Error::AuthFailed(reason);
     }
+    error
+}
+
+/// Connection failures that are about credentials rather than the network.
+///
+/// The decision is structural: IronRDP reports authentication problems as
+/// `ConnectorErrorKind::Credssp` with an SSPI error type or an NT status, never
+/// as text.
+fn classify(error: &ConnectorError) -> Error {
+    let detail = format!("{error:?}");
+    if is_credential_failure(error) {
+        Error::AuthFailed(detail)
+    } else {
+        Error::ConnectionClosed(format!("RDP connection failed: {detail}"))
+    }
+}
+
+fn is_credential_failure(error: &ConnectorError) -> bool {
+    match error.kind() {
+        ConnectorErrorKind::AccessDenied => true,
+        ConnectorErrorKind::Credssp(sspi::Error {
+            error_type,
+            nstatus,
+            ..
+        }) => {
+            use sspi::ErrorKind;
+            matches!(
+                *error_type,
+                ErrorKind::LogonDenied
+                    | ErrorKind::UnknownCredentials
+                    | ErrorKind::NoCredentials
+                    | ErrorKind::IncompleteCredentials
+                    | ErrorKind::WrongPrincipalName
+            ) || nstatus.is_some_and(is_logon_status)
+        }
+        _ => false,
+    }
+}
+
+/// NT statuses a server returns when the account or password is not accepted.
+fn is_logon_status(status: sspi::credssp::NStatusCode) -> bool {
+    use sspi::credssp::NStatusCode;
+    matches!(
+        status,
+        NStatusCode::NO_SUCH_USER
+            | NStatusCode::WRONG_PASSWORD
+            | NStatusCode::PASSWORD_RESTRICTION
+            | NStatusCode::PASSWORD_EXPIRED
+            | NStatusCode::PASSWORD_MUST_CHANGE
+            | NStatusCode::LOGON_FAILURE
+            | NStatusCode::ACCOUNT_RESTRICTION
+            | NStatusCode::INVALID_LOGON_HOURS
+            | NStatusCode::ACCOUNT_DISABLED
+            | NStatusCode::ACCOUNT_LOCKED_OUT
+            | NStatusCode::LOGON_NOT_GRANTED
+            | NStatusCode::LOGON_TYPE_NOT_GRANTED
+    )
 }
 
 /// Runs one connection: forwards clipboard traffic and consumes output events
@@ -766,7 +870,7 @@ async fn drive(
     let error = outcome
         .err()
         .unwrap_or_else(|| Error::ConnectionClosed("RDP session ended".into()));
-    shared.end(error);
+    shared.end(with_logon_verdict(&shared, error));
 }
 
 async fn handle_event(
@@ -777,6 +881,7 @@ async fn handle_event(
 ) -> Result<()> {
     match event {
         RdpOutputEvent::Connected => {
+            *lock(&shared.connected_at, "connected-at")? = Some(Instant::now());
             let _ = shared.state.send_replace(RdpState::Connected);
             if let Some((width, height)) = desktop {
                 let _ = input.try_send(RdpInputEvent::Resize {
@@ -819,10 +924,27 @@ async fn handle_event(
             let _ = response.send(AutoReconnectDecision::Continue);
         }
         RdpOutputEvent::AutoReconnected => {
+            *lock(&shared.connected_at, "connected-at")? = Some(Instant::now());
             let _ = shared.state.send_replace(RdpState::Connected);
         }
         RdpOutputEvent::ConnectionFailure(error) => return Err(classify(&error)),
         RdpOutputEvent::LogonError(info) => {
+            *lock(&shared.logon_error, "logon error")? = Some(format!("{info:?}"));
+            // With TLS security (no CredSSP) the server checks the password at
+            // logon and reports a refusal here. Nobody is at the screen to retry.
+            let refused = match info.error_type {
+                LogonErrorNotificationType::AccessDenied => true,
+                LogonErrorNotificationType::NtStatus(status) => {
+                    is_logon_status(sspi::credssp::NStatusCode(status))
+                }
+                _ => false,
+            };
+            if refused {
+                return Err(Error::AuthFailed(format!(
+                    "the server refused the logon: {:?}",
+                    info.error_data
+                )));
+            }
             tracing::warn!(?info, "RDP server reported a logon error");
         }
         RdpOutputEvent::Terminated(result) => {
@@ -957,6 +1079,8 @@ impl SessionBackend for RdpBackend {
     async fn displays(&self) -> Result<Vec<DisplayInfo>> {
         let fb = lock(&self.shared.fb, "framebuffer")?;
         Ok(vec![DisplayInfo {
+            x: 0,
+            y: 0,
             id: 0,
             width: fb.width,
             height: fb.height,
@@ -1007,5 +1131,58 @@ impl BackendFactory for RdpFactory {
 
     async fn create(&self, endpoint: &Endpoint) -> Result<Arc<dyn SessionBackend>> {
         Ok(Arc::new(RdpBackend::new(endpoint)?))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn credssp(error: sspi::Error) -> ConnectorError {
+        ConnectorError::new("test", ConnectorErrorKind::Credssp(error))
+    }
+
+    #[test]
+    fn logon_failures_are_classified_from_the_error_structure() {
+        let denied = credssp(sspi::Error::new(
+            sspi::ErrorKind::LogonDenied,
+            "logon denied",
+        ));
+        assert!(matches!(classify(&denied), Error::AuthFailed(_)));
+        let wrong = credssp(sspi::Error::new_with_nstatus(
+            sspi::ErrorKind::UnknownCredentials,
+            "server refused",
+            sspi::credssp::NStatusCode::LOGON_FAILURE,
+        ));
+        assert!(matches!(classify(&wrong), Error::AuthFailed(_)));
+        assert!(is_logon_status(sspi::credssp::NStatusCode::WRONG_PASSWORD));
+        assert!(is_logon_status(
+            sspi::credssp::NStatusCode::ACCOUNT_LOCKED_OUT
+        ));
+        assert!(!is_logon_status(sspi::credssp::NStatusCode::IO_TIMEOUT));
+        let access = ConnectorError::new("test", ConnectorErrorKind::AccessDenied);
+        assert!(matches!(classify(&access), Error::AuthFailed(_)));
+    }
+
+    #[test]
+    fn network_and_negotiation_failures_are_not_authentication_failures() {
+        // A TLS or crypto problem inside CredSSP says nothing about the password.
+        let cert = credssp(sspi::Error::new(
+            sspi::ErrorKind::UntrustedRoot,
+            "untrusted root",
+        ));
+        assert!(matches!(classify(&cert), Error::ConnectionClosed(_)));
+        let generic = ConnectorError::new("test", ConnectorErrorKind::General);
+        assert!(matches!(classify(&generic), Error::ConnectionClosed(_)));
+    }
+
+    #[test]
+    fn layout_option_accepts_decimal_and_hex() {
+        assert_eq!(parse_layout("1033").unwrap(), 1033);
+        assert_eq!(parse_layout("0x0407").unwrap(), 0x0407);
+        assert_eq!(parse_layout(" 0X40C ").unwrap(), 0x40c);
+        assert!(parse_layout("de").is_err());
+        assert!(parse_layout("").is_err());
     }
 }

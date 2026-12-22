@@ -64,9 +64,11 @@ impl Config {
             Some(_) => return Err("`tokens` must be an array of tables ([[tokens]])".into()),
             None => Vec::new(),
         };
+        arc_server::Tokens::from_entries(&tokens).map_err(|e| format!("configuration: {e}"))?;
         let policy: Policy = toml::Value::Table(table)
             .try_into()
             .map_err(|e| format!("policy: {e}"))?;
+        policy.validate().map_err(|e| format!("policy: {e}"))?;
         Ok(Self {
             policy,
             tokens,
@@ -97,5 +99,11 @@ mod tests {
         );
         assert!(Config::parse("tokens = 1\n").is_err());
         assert!(Config::parse("[agents.x]\nbogus = true\n").is_err());
+        let short = Config::parse("[[tokens]]\nagent = \"bot\"\ntoken = \"short\"\n");
+        assert!(short.unwrap_err().contains("too short"));
+        let plain_http = Config::parse("[approval]\nurl = \"http://reviews.example.com/decide\"\n");
+        assert!(plain_http.unwrap_err().contains("https"));
+        let loopback = Config::parse("[approval]\nurl = \"http://127.0.0.1:9000/decide\"\n");
+        assert!(loopback.is_ok());
     }
 }

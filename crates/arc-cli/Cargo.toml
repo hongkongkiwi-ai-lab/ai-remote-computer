@@ -18,6 +18,7 @@ arc-backend-rdp.workspace = true
 arc-backend-rustdesk.workspace = true
 arc-backend-vnc.workspace = true
 arc-core.workspace = true
+arc-ocr.workspace = true
 arc-policy.workspace = true
 arc-server.workspace = true
 arc-store.workspace = true

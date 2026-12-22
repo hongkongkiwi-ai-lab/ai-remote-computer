@@ -12,7 +12,7 @@ use zeroize::Zeroize;
 use crate::rfb::Reader;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SecurityType {
+pub enum SecurityType {
     None = 1,
     VncAuth = 2,
     Ard = 30,
@@ -86,14 +86,14 @@ impl SecurityPreference {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RfbVersion {
+pub enum RfbVersion {
     V3_3,
     V3_7,
     V3_8,
 }
 
 impl RfbVersion {
-    pub(crate) fn parse(hello: &[u8; 12]) -> Result<Self> {
+    pub fn parse(hello: &[u8; 12]) -> Result<Self> {
         let text = std::str::from_utf8(hello)
             .map_err(|_| Error::Protocol("server greeting is not ASCII".into()))?;
         let digits =
@@ -246,7 +246,7 @@ fn put_field(dst: &mut [u8], value: &str) {
 }
 
 /// Runs the security handshake. Returns the security type that was agreed.
-pub(crate) async fn negotiate<R, W>(
+pub async fn negotiate<R, W>(
     reader: &mut Reader<R>,
     writer: &mut W,
     version: RfbVersion,
@@ -375,7 +375,7 @@ where
     Ok(chosen)
 }
 
-async fn read_reason<R: AsyncReadExt + Unpin>(
+pub(crate) async fn read_reason<R: AsyncReadExt + Unpin>(
     reader: &mut Reader<R>,
     version: RfbVersion,
 ) -> Result<String> {

@@ -24,7 +24,7 @@ use flate2::write::ZlibEncoder;
 use md5::{Digest, Md5};
 use num_bigint::BigUint;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use crate::auth::vnc_auth_response;
@@ -57,6 +57,15 @@ enum Logged {
     Encodings(Vec<i32>),
     /// The screen content used for full frames was replaced.
     Screen,
+    /// A VeNCrypt exchange: the client's version and the sub-type it selected, 0 when it
+    /// hung up because it could use none.
+    Vencrypt {
+        version: [u8; 2],
+        subtype: u32,
+    },
+    /// The client started the TLS handshake right after choosing anonymous TLS: whether
+    /// the first bytes were a TLS handshake record.
+    AnonTls(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +101,8 @@ struct ServerConfig {
     /// `(username, password)` accepted by ARD authentication.
     ard: Option<(String, String)>,
     extended_clipboard: bool,
+    /// VeNCrypt sub-types offered when the client selects security type 19.
+    vencrypt: Vec<u32>,
 }
 
 struct MockServer {
@@ -262,21 +273,15 @@ async fn serve(
     mut script: mpsc::UnboundedReceiver<Script>,
     log: Arc<Mutex<Vec<Logged>>>,
 ) {
-    let Ok((mut stream, _)) = listener.accept().await else {
-        return;
-    };
     let push = |entry: Logged| log.lock().unwrap().push(entry);
     let security = if config.security.is_empty() {
         vec![1, 2, 30]
     } else {
         config.security.clone()
     };
-    stream.write_all(b"RFB 003.008\n").await.unwrap();
-    let mut hello = [0u8; 12];
-    stream.read_exact(&mut hello).await.unwrap();
-    stream.write_all(&[security.len() as u8]).await.unwrap();
-    stream.write_all(&security).await.unwrap();
-    let chosen = stream.read_u8().await.unwrap();
+    let Some((mut stream, chosen)) = admit(&listener, &config, &security, &log).await else {
+        return;
+    };
 
     let mut rejected = config.reject_reason.is_some();
     match chosen {
@@ -476,6 +481,82 @@ async fn serve(
                     _ => break,
                 }
             }
+        }
+    }
+}
+
+/// Greets clients until one selects a plain security type. A client that gives up during
+/// the security handshake (it found no TLS it can use) comes back on a new connection.
+/// The mock has no TLS: VeNCrypt is answered up to the client's sub-type choice, then the
+/// connection is dropped.
+async fn admit(
+    listener: &TcpListener,
+    config: &ServerConfig,
+    security: &[u8],
+    log: &Arc<Mutex<Vec<Logged>>>,
+) -> Option<(TcpStream, u8)> {
+    loop {
+        let (mut stream, _) = listener.accept().await.ok()?;
+        let chosen = async {
+            stream.write_all(b"RFB 003.008\n").await.ok()?;
+            let mut hello = [0u8; 12];
+            stream.read_exact(&mut hello).await.ok()?;
+            stream.write_all(&[security.len() as u8]).await.ok()?;
+            stream.write_all(security).await.ok()?;
+            stream.read_u8().await.ok()
+        }
+        .await;
+        let Some(chosen) = chosen else {
+            continue;
+        };
+        if chosen == 18 {
+            let hello = async {
+                let mut head = [0u8; 5];
+                let _ = stream.read_exact(&mut head).await;
+                Some(Logged::AnonTls(head[0] == 0x16 && head[1] == 0x03))
+            };
+            tokio::pin!(hello);
+            // A client that waits for something before its ClientHello leaves the mock waiting.
+            let seen = match tokio::time::timeout(Duration::from_secs(3), hello).await {
+                Ok(entry) => entry,
+                Err(_) => Some(Logged::AnonTls(false)),
+            };
+            if let Some(entry) = seen {
+                log.lock().unwrap().push(entry);
+            }
+            continue;
+        }
+        if chosen != 19 {
+            return Some((stream, chosen));
+        }
+        let list = std::iter::once(config.vencrypt.len() as u8)
+            .chain(
+                config
+                    .vencrypt
+                    .iter()
+                    .flat_map(|subtype| subtype.to_be_bytes()),
+            )
+            .collect::<Vec<u8>>();
+        let exchange = async {
+            stream.write_all(&[0, 2]).await.ok()?;
+            let mut version = [0u8; 2];
+            stream.read_exact(&mut version).await.ok()?;
+            stream.write_all(&[0]).await.ok()?;
+            stream.write_all(&list).await.ok()?;
+            let mut selection = [0u8; 4];
+            let selected = stream.read_exact(&mut selection).await.is_ok();
+            Some(Logged::Vencrypt {
+                version,
+                subtype: if selected {
+                    u32::from_be_bytes(selection)
+                } else {
+                    0
+                },
+            })
+        }
+        .await;
+        if let Some(entry) = exchange {
+            log.lock().unwrap().push(entry);
         }
     }
 }
@@ -1030,4 +1111,207 @@ async fn unreachable_servers_fail_with_a_connection_error() {
     let backend = VncBackend::new(&endpoint).unwrap();
     let err = backend.connect().await.err().expect("refused");
     assert!(matches!(err, Error::ConnectionClosed(_)), "{err}");
+}
+
+fn with_tls(mut endpoint: Endpoint, tls: &str) -> Endpoint {
+    endpoint.options.insert("tls".into(), tls.into());
+    endpoint
+}
+
+/// Connects with `endpoint`; the mock has no TLS, so a handshake that reaches for it fails.
+async fn connect_error(endpoint: &Endpoint) -> Error {
+    VncBackend::new(endpoint)
+        .unwrap()
+        .connect()
+        .await
+        .expect_err("the mock cannot complete this handshake")
+}
+
+#[tokio::test]
+async fn tls_required_fails_when_the_server_offers_no_tls() {
+    let server = start(ServerConfig {
+        security: vec![1, 2],
+        ..ServerConfig::default()
+    })
+    .await;
+    let endpoint = with_tls(endpoint(&server, Some("secret"), None), "required");
+    let error = connect_error(&endpoint).await.to_string();
+    assert!(
+        error.contains("tls=required but the server offers no TLS security type (types: 1, 2)"),
+        "{error}"
+    );
+    assert!(server.log().is_empty(), "nothing was chosen");
+}
+
+#[tokio::test]
+async fn vencrypt_answers_version_0_2_and_picks_the_certified_sub_type() {
+    // x11vnc with a password offers TLSVNC before X509VNC.
+    let server = start(ServerConfig {
+        security: vec![2, 19, 18],
+        vencrypt: vec![258, 261],
+        password: Some(b"secret".to_vec()),
+        ..ServerConfig::default()
+    })
+    .await;
+    let endpoint = with_tls(endpoint(&server, Some("secret"), None), "required");
+    let error = connect_error(&endpoint).await;
+    // The mock hangs up where the TLS handshake would start.
+    assert!(matches!(error, Error::ConnectionClosed(_)), "{error}");
+    assert_eq!(
+        server.log(),
+        vec![Logged::Vencrypt {
+            version: [0, 2],
+            subtype: 261
+        }]
+    );
+}
+
+#[tokio::test]
+async fn tls_off_keeps_to_the_plain_handshake() {
+    let server = start(ServerConfig {
+        security: vec![2, 19, 18],
+        vencrypt: vec![258, 261],
+        password: Some(b"secret".to_vec()),
+        ..ServerConfig::default()
+    })
+    .await;
+    let endpoint = with_tls(endpoint(&server, Some("secret"), None), "off");
+    let backend = VncBackend::new(&endpoint).unwrap();
+    backend.connect().await.expect("connect");
+    assert_eq!(pixel(&backend.frame().unwrap(), 3, 2), [48, 32, 128]);
+    assert!(
+        backend.describe().contains("RFB 3.8, VNC Authentication)"),
+        "{}",
+        backend.describe()
+    );
+    assert!(
+        !server
+            .log()
+            .iter()
+            .any(|entry| matches!(entry, Logged::Vencrypt { .. })),
+        "VeNCrypt was never selected: {:?}",
+        server.log()
+    );
+}
+
+#[tokio::test]
+async fn auto_connects_again_in_the_clear_when_vencrypt_has_no_usable_sub_type() {
+    // X509Plain needs a username; this device has only a password.
+    let server = start(ServerConfig {
+        security: vec![19, 2],
+        vencrypt: vec![262],
+        password: Some(b"secret".to_vec()),
+        ..ServerConfig::default()
+    })
+    .await;
+    let backend = connect(&server, Some("secret"), None).await;
+    assert_eq!(pixel(&backend.frame().unwrap(), 3, 2), [48, 32, 128]);
+    assert!(
+        backend.describe().contains("VNC Authentication)"),
+        "{}",
+        backend.describe()
+    );
+    let log = server.log();
+    assert_eq!(
+        log.first(),
+        Some(&Logged::Vencrypt {
+            version: [0, 2],
+            subtype: 0
+        }),
+        "the first connection gave up on VeNCrypt: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn strict_verification_refuses_vencrypt_sub_types_without_a_certificate() {
+    let server = start(ServerConfig {
+        security: vec![19],
+        vencrypt: vec![258],
+        password: Some(b"secret".to_vec()),
+        ..ServerConfig::default()
+    })
+    .await;
+    let mut endpoint = with_tls(endpoint(&server, Some("secret"), None), "required");
+    endpoint
+        .options
+        .insert("tls-verify".into(), "strict".into());
+    let error = connect_error(&endpoint).await.to_string();
+    assert!(
+        error.contains(
+            "tls=required but none of the VeNCrypt sub-types the server offers (TLSVNC) is usable: tls-verify=strict and tls-pin refuse TLSVNC, which offers no server authentication"
+        ),
+        "{error}"
+    );
+    // The mock notices the hang-up after the client has given up.
+    wait_until(|| !server.log().is_empty()).await;
+    assert_eq!(
+        server.log(),
+        vec![Logged::Vencrypt {
+            version: [0, 2],
+            subtype: 0
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_pin_or_strict_verification_never_falls_back_to_a_plain_connection() {
+    // The server also offers plain VNC authentication, so a fallback would connect.
+    let server = start(ServerConfig {
+        security: vec![19, 2],
+        vencrypt: vec![258],
+        password: Some(b"secret".to_vec()),
+        ..ServerConfig::default()
+    })
+    .await;
+    for (key, value) in [
+        ("tls-verify", "strict"),
+        (
+            "tls-pin",
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        ),
+    ] {
+        let mut endpoint = with_tls(endpoint(&server, Some("secret"), None), "auto");
+        endpoint.options.insert(key.into(), value.into());
+        let error = connect_error(&endpoint).await.to_string();
+        assert!(
+            error.contains("tls=auto but none of the VeNCrypt sub-types"),
+            "{key}: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tls_options_are_checked_when_the_backend_is_built() {
+    let server = start(ServerConfig::default()).await;
+    for (option, value, expected) in [
+        ("tls", "always", "unknown vnc tls option"),
+        ("tls-verify", "yes", "unknown vnc tls-verify option"),
+        ("tls-pin", "sha256:zz", "tls-pin must look like sha256:"),
+    ] {
+        let mut endpoint = endpoint(&server, None, None);
+        endpoint.options.insert(option.into(), value.into());
+        let error = VncBackend::new(&endpoint)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(error.contains(expected), "{option}={value}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn anonymous_tls_starts_the_handshake_right_after_the_type() {
+    // x11vnc waits for the ClientHello once it reads the type byte; a client that
+    // first waits for a SecurityResult hangs until the server times out.
+    let server = start(ServerConfig {
+        security: vec![2, 18],
+        password: Some(b"secret".to_vec()),
+        ..ServerConfig::default()
+    })
+    .await;
+    let endpoint = with_tls(endpoint(&server, Some("secret"), None), "required");
+    let error = connect_error(&endpoint).await;
+    // The mock has no TLS, so the handshake ends when it closes the connection.
+    assert!(matches!(error, Error::ConnectionClosed(_)), "{error}");
+    wait_until(|| !server.log().is_empty()).await;
+    assert_eq!(server.log(), vec![Logged::AnonTls(true)]);
 }

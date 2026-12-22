@@ -73,6 +73,29 @@ impl Rect {
         })
     }
 
+    /// The part of two rectangles that overlaps; `None` when they do not.
+    pub fn intersection(self, other: Rect) -> Option<Rect> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let right = self
+            .x
+            .saturating_add(self.width)
+            .min(other.x.saturating_add(other.width));
+        let bottom = self
+            .y
+            .saturating_add(self.height)
+            .min(other.y.saturating_add(other.height));
+        if right <= x || bottom <= y {
+            return None;
+        }
+        Some(Rect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        })
+    }
+
     pub fn area(self) -> u64 {
         u64::from(self.width) * u64::from(self.height)
     }
@@ -125,6 +148,25 @@ mod tests {
         assert!(parse_numbers::<4>("1,2,x,4", "crop").is_err());
         assert!(parse_numbers::<4>("1,2,3", "crop").is_err());
         assert!(parse_numbers::<2>("-1,2", "crop").is_err());
+    }
+
+    #[test]
+    fn intersection_at_the_u32_edge_is_none_without_overflowing() {
+        // Both rectangles come from the `coords_parse` fuzz target.
+        let edge = Rect {
+            x: u32::MAX,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let rest = Rect {
+            x: 0,
+            y: 0,
+            width: u32::MAX,
+            height: u32::MAX,
+        };
+        assert_eq!(edge.intersection(rest), None);
+        assert_eq!(rest.intersection(edge), None);
     }
 
     #[test]

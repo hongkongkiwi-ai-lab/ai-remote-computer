@@ -1,64 +1,76 @@
-//! MCP tool handlers. One handler instance serves one agent.
+//! MCP tool handlers. One handler instance serves one agent over one transport.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_core::backend::{ClipboardOp, Endpoint};
-use arc_core::image;
-use arc_core::input::{Command, CoordSpace, InputOptions};
-use arc_core::{Capture, DisplayInfo, ScreenshotOptions, SessionHandle, SessionSummary};
+use arc_core::input::{Command, CoordSpace, InputOptions, PointerButton};
+use arc_core::{
+    Capture, DisplayInfo, ScreenshotOptions, SessionHandle, SessionSummary, StepRecord,
+};
 use arc_policy::Capability;
+use arc_ssh::Direction;
 use arc_store::DeviceSummary;
 use base64::Engine;
-use rmcp::handler::server::wrapper::Parameters;
-use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Json};
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::app::{Agent, App};
+use crate::app::{Agent, App, ChangeReport, TextMatch, TextMatches};
 
-/// Minutes a `wait_for_screen_change` call may block at most.
-const MAX_WAIT: Duration = Duration::from_secs(300);
+/// A repeated command that had no effect this many times is flagged.
+const DEFAULT_SETTLE_MS: u64 = 250;
+/// Output kept from each stream of a terminal command.
+const DEFAULT_TERMINAL_OUTPUT: usize = 16 * 1024;
+/// Longest terminal command run.
+const MAX_TERMINAL_SECONDS: f64 = 120.0;
 
-/// MCP server bound to one agent. Cheap to clone.
 #[derive(Clone)]
 pub struct ArcMcp {
     app: Arc<App>,
     agent: Agent,
+    /// `mcp-stdio` or `mcp-http`, for the audit log.
+    transport: &'static str,
     tool_router: ToolRouter<Self>,
 }
 
 impl ArcMcp {
+    /// A handler for the stdio transport.
     pub fn new(app: Arc<App>, agent: Agent) -> Self {
+        Self::for_transport(app, agent, "mcp-stdio")
+    }
+
+    /// A handler for the Streamable HTTP transport.
+    pub fn for_http(app: Arc<App>, agent: Agent) -> Self {
+        Self::for_transport(app, agent, "mcp-http")
+    }
+
+    fn for_transport(app: Arc<App>, agent: Agent, transport: &'static str) -> Self {
         Self {
             app,
             agent,
+            transport,
             tool_router: Self::tool_router(),
         }
     }
 
-    fn check(&self, device: Option<&str>, capability: Capability) -> Result<(), McpError> {
-        self.app
-            .check(&self.agent, device, capability)
-            .map_err(mcp_error)
-    }
-
     fn session(&self, id: &str, capability: Capability) -> Result<Arc<SessionHandle>, McpError> {
-        let handle = self.app.session(&self.agent, id).map_err(mcp_error)?;
-        self.check(Some(&handle.endpoint.host), capability)?;
-        Ok(handle)
+        self.app
+            .check_session(&self.agent, id, capability)
+            .map_err(mcp_error)
     }
 
     fn render(&self, capture: Capture) -> CallToolResult {
         match capture {
             Capture::Unchanged { generation } => CallToolResult::success(vec![ContentBlock::text(
-                json!({"unchanged": true, "generation": generation}).to_string(),
+                json!({ "unchanged": true, "generation": generation }).to_string(),
             )]),
             Capture::Image(image) => {
-                let meta = json!({
+                let mut meta = json!({
                     "unchanged": false,
                     "generation": image.frame.generation,
                     "width": image.width,
@@ -72,6 +84,13 @@ impl ArcMcp {
                     "origin_x": image.map.origin_x,
                     "origin_y": image.map.origin_y,
                 });
+                if let Some(changed) = &image.changed {
+                    meta["changed"] = json!({
+                        "x": changed.bounds.x, "y": changed.bounds.y,
+                        "width": changed.bounds.width, "height": changed.bounds.height,
+                        "ratio": changed.ratio,
+                    });
+                }
                 let data = base64::engine::general_purpose::STANDARD.encode(&image.data);
                 CallToolResult::success(vec![
                     ContentBlock::text(meta.to_string()),
@@ -79,6 +98,45 @@ impl ArcMcp {
                 ])
             }
         }
+    }
+
+    async fn audit(&self, action: &str, target: &str, error: Option<&str>, started: Instant) {
+        self.app
+            .audit(self.transport, &self.agent, action, target, error, started)
+            .await;
+    }
+
+    /// Asks for approval when the policy requires it for this capability.
+    async fn approve(
+        &self,
+        id: &str,
+        capability: Capability,
+        summary: &str,
+        action: &str,
+        arguments: &Value,
+    ) -> Result<(), McpError> {
+        let target = self.app.target(id);
+        self.app
+            .approve(&self.agent, &target, capability, summary, action, arguments)
+            .await
+            .map_err(mcp_error)
+    }
+
+    async fn typed<T>(
+        &self,
+        action: &str,
+        target: &str,
+        started: Instant,
+        result: Result<T, McpError>,
+    ) -> Result<T, McpError> {
+        match &result {
+            Ok(_) => self.audit(action, target, None, started).await,
+            Err(error) => {
+                self.audit(action, target, Some(&error.to_string()), started)
+                    .await
+            }
+        }
+        result
     }
 }
 
@@ -96,7 +154,7 @@ pub struct SessionArgs {
     pub id: String,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScreenshotArgs {
     /// Session id returned by `connect`.
     pub id: String,
@@ -112,15 +170,27 @@ pub struct ScreenshotArgs {
     /// Only capture this region of the remote display, in frame pixels.
     #[serde(default)]
     pub crop: Option<arc_core::coords::Rect>,
-    /// Draw a labelled-free reference grid with this many columns and rows.
+    /// Draw a numbered marker on every occurrence of this text (needs OCR); the markers are listed in the metadata.
+    #[serde(default)]
+    pub find: Option<String>,
+    /// Match `find` as a whole word or phrase instead of a substring.
+    #[serde(default)]
+    pub exact: Option<bool>,
+    /// Overlay a reference grid with this many columns and rows.
     #[serde(default)]
     pub grid: Option<arc_core::GridSpec>,
     /// Return `unchanged` if the frame generation still equals this value.
     #[serde(default)]
     pub if_changed_since: Option<u64>,
+    /// Only capture this display, as listed by `displays`.
+    #[serde(default)]
+    pub display: Option<u32>,
+    /// Crop to the pixels that changed since the frame with this generation (from an earlier screenshot). Returns `unchanged` when nothing changed.
+    #[serde(default)]
+    pub changed_since: Option<u64>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct WaitArgs {
     /// Session id returned by `connect`.
     pub id: String,
@@ -136,7 +206,7 @@ fn default_wait_s() -> Option<f64> {
     Some(10.0)
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct InputArgs {
     /// Session id returned by `connect`.
     pub id: String,
@@ -145,7 +215,7 @@ pub struct InputArgs {
     /// `frame` (default): coordinates are remote display pixels. `image`: coordinates refer to the last screenshot returned to this session.
     #[serde(default)]
     pub coord_space: CoordSpace,
-    /// After sending, wait until the screen stops changing for this many milliseconds (at most 5000).
+    /// After sending, wait until the screen stops changing for this many milliseconds (default 250, at most 5000).
     #[serde(default)]
     pub wait_settle_ms: Option<u64>,
     /// Also return a screenshot taken after the input.
@@ -153,7 +223,7 @@ pub struct InputArgs {
     pub return_screenshot: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ClipboardArgs {
     /// Session id returned by `connect`.
     pub id: String,
@@ -177,19 +247,10 @@ pub struct InputReport {
     pub generation: u64,
     /// Commands that were sent.
     pub commands: usize,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct ChangeReport {
-    /// `true` when the screen changed within the timeout.
-    pub changed: bool,
-    /// Generation of the newest frame.
-    pub generation: u64,
-    /// Fraction of pixels that differ from the frame at the start of the wait.
+    /// Fraction of pixels that differ between the frames before and after the input.
     pub changed_ratio: Option<f64>,
-    /// Bounding box of the changed pixels, in frame pixels.
-    pub bounds: Option<arc_core::coords::Rect>,
-    pub elapsed_ms: u64,
+    /// Set when the same commands were sent several times without any visible effect.
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -198,21 +259,241 @@ pub struct ClipboardReport {
     pub text: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct FindTextArgs {
+    /// Session id returned by `connect`.
+    pub id: String,
+    /// Text to look for, case-insensitive.
+    pub query: String,
+    /// Match a whole word or phrase instead of a substring.
+    #[serde(default)]
+    pub exact: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct ClickTextArgs {
+    /// Session id returned by `connect`.
+    pub id: String,
+    /// Text to click, case-insensitive.
+    pub query: String,
+    /// Match a whole word or phrase instead of a substring.
+    #[serde(default)]
+    pub exact: Option<bool>,
+    /// Which occurrence when there are several, counting from 0 top to bottom, left to right.
+    #[serde(default)]
+    pub nth: Option<usize>,
+    /// Mouse button (default left).
+    #[serde(default)]
+    pub button: Option<PointerButton>,
+    /// 1 for a single click (default), 2 for a double click, 3 for a triple click.
+    #[serde(default)]
+    pub count: Option<u8>,
+    /// After clicking, wait until the screen stops changing for this many milliseconds (default 500).
+    #[serde(default)]
+    pub wait_settle_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct WaitForTextArgs {
+    /// Session id returned by `connect`.
+    pub id: String,
+    /// Text to wait for, case-insensitive.
+    pub query: String,
+    /// Match a whole word or phrase instead of a substring.
+    #[serde(default)]
+    pub exact: Option<bool>,
+    /// Maximum seconds to wait (default 20, at most 300).
+    #[serde(default = "default_text_wait_s")]
+    pub timeout_s: Option<f64>,
+}
+
+fn default_text_wait_s() -> Option<f64> {
+    Some(20.0)
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ClickTextReport {
+    /// The match that was clicked.
+    pub clicked: TextMatch,
+    /// Frame generation observed after the click.
+    pub generation: u64,
+    /// Fraction of pixels that changed after the click.
+    pub changed_ratio: Option<f64>,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RecordingArgs {
+    /// Session id returned by `connect`.
+    pub id: String,
+    /// Subdirectory of the recordings directory for the files (default: a new one there).
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RecordingReport {
+    /// Directory holding `NNNN-input.json`, `NNNN-before.png`, `NNNN-after.png` and `NNNN-screenshot.png` files.
+    pub dir: String,
+    /// `true` right after recording started, `false` when it was already running.
+    pub started: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct TerminalArgs {
+    /// Session id returned by `connect`.
+    pub id: String,
+    /// The command line to run on the device, through its login shell.
+    pub command: String,
+    /// Seconds before the command is killed (default 30, at most 120).
+    #[serde(default)]
+    pub timeout_s: Option<f64>,
+    /// Bytes kept from each of stdout and stderr (default 16384).
+    #[serde(default)]
+    pub max_output_bytes: Option<usize>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TerminalReport {
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    /// `true` when stdout or stderr was longer than the limit.
+    pub truncated: bool,
+    /// `true` when the command hit the time limit and was killed.
+    pub timed_out: bool,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct FileTransferArgs {
+    /// Session id returned by `connect`.
+    pub id: String,
+    pub direction: TransferDirection,
+    /// File name inside the gateway's transfer directory; relative paths create subdirectories on download.
+    pub local: String,
+    /// Path on the device.
+    pub remote: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TransferDirection {
+    /// Copy from the gateway to the device.
+    Upload,
+    /// Copy from the device to the gateway.
+    Download,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TransferReport {
+    pub direction: TransferDirection,
+    /// The local file that was sent, or where the downloaded file was stored.
+    pub local: String,
+    pub remote: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CloseReport {
+    /// Session id returned by `connect`.
+    pub id: String,
+    pub closed: bool,
+}
+
 fn mcp_error(error: arc_core::Error) -> McpError {
     use arc_core::Error as E;
     match error {
-        E::InvalidArgument(reason) => McpError::invalid_params(reason, None),
+        E::InvalidArgument(_) | E::AccessDenied { .. } | E::AuthFailed(_) | E::Unsupported(..) => {
+            McpError::invalid_params(error.to_string(), None)
+        }
         E::SessionNotFound(_) | E::DeviceNotFound(_) => {
             McpError::invalid_params(error.to_string(), None)
         }
-        E::AccessDenied { .. } => McpError::invalid_params(error.to_string(), None),
-        E::AuthFailed(_) => McpError::invalid_params(error.to_string(), None),
         other => McpError::internal_error(other.to_string(), None),
     }
 }
 
 fn summary(handle: &SessionHandle) -> SessionSummary {
     handle.summary()
+}
+
+/// One line describing what a batch of commands would do, for approvals and logs.
+fn summarize(commands: &[Command]) -> String {
+    commands
+        .iter()
+        .map(|command| match command {
+            Command::Move { x, y } => format!("move to ({x},{y})"),
+            Command::Button { button, state } => format!("{state:?} {button:?} button"),
+            Command::Click {
+                x,
+                y,
+                button,
+                count,
+            } => {
+                let button = button.map_or("left", |b| match b {
+                    PointerButton::Left => "left",
+                    PointerButton::Middle => "middle",
+                    PointerButton::Right => "right",
+                    _ => "other",
+                });
+                let at = match (x, y) {
+                    (Some(x), Some(y)) => format!(" at ({x},{y})"),
+                    _ => String::new(),
+                };
+                format!("{button} click{at} x{}", count.unwrap_or(1))
+            }
+            Command::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                ..
+            } => {
+                format!("drag ({from_x},{from_y}) to ({to_x},{to_y})")
+            }
+            Command::Wheel {
+                horizontal,
+                vertical,
+                ..
+            } => {
+                format!("scroll {horizontal} across, {vertical} down")
+            }
+            Command::KeyDown { key } => format!("hold {key}"),
+            Command::KeyUp { key } => format!("release {key}"),
+            Command::Press { key } => format!("press {key}"),
+            Command::Hotkey { keys } => {
+                let keys: Vec<String> = keys.iter().map(ToString::to_string).collect();
+                format!("hotkey {}", keys.join("+"))
+            }
+            Command::Type { text } => {
+                let mut text: String = text.chars().take(80).collect();
+                if text.chars().count() == 80 {
+                    text.push('…');
+                }
+                format!("type {text:?}")
+            }
+            Command::Wait { ms } => format!("wait {ms} ms"),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The first 80 characters of a text, for summaries and approvals.
+fn excerpt(text: &str) -> String {
+    let mut head: String = text.chars().take(80).collect();
+    if head.chars().count() < text.chars().count() {
+        head.push('…');
+    }
+    head
+}
+
+fn settle(ms: Option<u64>, default: u64) -> InputOptions {
+    InputOptions {
+        coord_space: CoordSpace::Frame,
+        wait_settle_ms: Some(ms.unwrap_or(default).min(5_000)),
+    }
 }
 
 #[tool_router(router = tool_router)]
@@ -227,7 +508,9 @@ impl ArcMcp {
         )
     )]
     async fn list_devices(&self) -> Result<Json<Vec<DeviceSummary>>, McpError> {
-        Ok(Json(self.app.visible_devices(&self.agent)))
+        let started = Instant::now();
+        let result = Ok(Json(self.app.visible_devices(&self.agent)));
+        self.typed("list_devices", "-", started, result).await
     }
 
     #[tool(
@@ -243,13 +526,26 @@ impl ArcMcp {
         &self,
         Parameters(args): Parameters<ConnectArgs>,
     ) -> Result<Json<SessionSummary>, McpError> {
-        self.check(args.device.as_deref(), Capability::Connect)?;
-        let handle = self
-            .app
-            .connect(&self.agent, args.device.as_deref(), args.endpoint)
-            .await
-            .map_err(mcp_error)?;
-        Ok(Json(summary(&handle)))
+        let started = Instant::now();
+        let result = async {
+            self.app
+                .check(&self.agent, args.device.as_deref(), Capability::Connect)
+                .map_err(mcp_error)?;
+            let handle = self
+                .app
+                .connect(&self.agent, args.device.as_deref(), args.endpoint)
+                .await
+                .map_err(mcp_error)?;
+            Ok(Json(summary(&handle)))
+        }
+        .await;
+        self.typed(
+            "connect",
+            args.device.as_deref().unwrap_or("-"),
+            started,
+            result,
+        )
+        .await
     }
 
     #[tool(
@@ -262,7 +558,9 @@ impl ArcMcp {
         )
     )]
     async fn list_sessions(&self) -> Result<Json<Vec<SessionSummary>>, McpError> {
-        Ok(Json(self.app.sessions_of(&self.agent)))
+        let started = Instant::now();
+        let result = Ok(Json(self.app.sessions_of(&self.agent)));
+        self.typed("list_sessions", "-", started, result).await
     }
 
     #[tool(
@@ -278,13 +576,19 @@ impl ArcMcp {
         &self,
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<Json<SessionSummary>, McpError> {
-        let handle = self.session(&args.id, Capability::Screenshot)?;
-        Ok(Json(summary(&handle)))
+        let started = Instant::now();
+        let result = async {
+            let handle = self.session(&args.id, Capability::Screenshot)?;
+            Ok(Json(summary(&handle)))
+        }
+        .await;
+        self.typed("session_status", &args.id, started, result)
+            .await
     }
 
     #[tool(
         name = "screenshot",
-        description = "Capture the remote screen as an image (PNG or JPEG). Optionally downscale, crop or overlay a grid. The text block before the image carries its generation and the scale to convert image pixels back to display pixels.",
+        description = "Capture the remote screen as an image (PNG or JPEG). Optionally downscale, crop to a display or to what changed, overlay a grid, or mark every occurrence of a text. The text block before the image carries the frame generation, the scale to convert image pixels back to display pixels, and any text markers.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -295,18 +599,72 @@ impl ArcMcp {
         &self,
         Parameters(args): Parameters<ScreenshotArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let handle = self.session(&args.id, Capability::Screenshot)?;
-        let options = ScreenshotOptions {
-            max_width: args.max_width,
-            format: args.format,
-            jpeg_quality: args.jpeg_quality.unwrap_or(80),
-            crop: args.crop,
-            grid: args.grid,
-            if_changed_since: args.if_changed_since,
-            refresh: true,
-        };
-        let capture = handle.screenshot(&options).await.map_err(mcp_error)?;
-        Ok(self.render(capture))
+        let started = Instant::now();
+        let result = async {
+            let handle = self.session(&args.id, Capability::Screenshot)?;
+            // Text markers are found on the full frame before anything is cropped.
+            let found = match &args.find {
+                Some(query) => Some(
+                    self.app
+                        .find_text(&self.agent, &args.id, query, args.exact.unwrap_or(false))
+                        .await
+                        .map_err(mcp_error)?,
+                ),
+                None => None,
+            };
+            let options = ScreenshotOptions {
+                max_width: args.max_width,
+                format: args.format,
+                jpeg_quality: args.jpeg_quality.unwrap_or(80),
+                crop: args.crop,
+                grid: args.grid,
+                if_changed_since: args.if_changed_since,
+                refresh: true,
+                display: args.display,
+                changed_since: args.changed_since,
+            };
+            let capture = match &found {
+                Some(found) => {
+                    let marked = arc_core::Frame::new(
+                        found.frame.width,
+                        found.frame.height,
+                        found.frame.generation,
+                        marked_pixels(&found.frame, &found.matches.matches).map_err(mcp_error)?,
+                    )
+                    .map_err(mcp_error)?;
+                    handle.render_frame(marked, &options).await.map_err(mcp_error)?
+                }
+                None => handle.screenshot(&options).await.map_err(mcp_error)?,
+            };
+            let mut result = self.render(capture);
+            if let Some(found) = found {
+                let markers: Vec<Value> = found
+                    .matches
+                    .matches
+                    .iter()
+                    .enumerate()
+                    .map(|(index, found)| {
+                        json!({
+                            "mark": index + 1,
+                            "text": found.text,
+                            "confidence": found.confidence,
+                            "x": found.x,
+                            "y": found.y,
+                            "rect": {"x": found.rect.x, "y": found.rect.y, "width": found.rect.width, "height": found.rect.height},
+                        })
+                    })
+                    .collect();
+                if let Some(ContentBlock::Text(text)) = result.content.first()
+                    && let Ok(mut meta) = serde_json::from_str::<Value>(&text.text)
+                {
+                    meta["markers"] = Value::Array(markers);
+                    result.content[0] = ContentBlock::text(meta.to_string());
+                }
+            }
+            Ok(result)
+        }
+        .await;
+        self.typed("screenshot", &args.id, started, result).await
     }
 
     #[tool(
@@ -322,32 +680,19 @@ impl ArcMcp {
         &self,
         Parameters(args): Parameters<WaitArgs>,
     ) -> Result<Json<ChangeReport>, McpError> {
-        let handle = self.session(&args.id, Capability::Screenshot)?;
-        let timeout = Duration::from_secs_f64(
-            args.timeout_s
-                .unwrap_or(10.0)
-                .clamp(0.0, MAX_WAIT.as_secs_f64()),
-        );
         let started = Instant::now();
-        let frame = handle
-            .wait_for_change(timeout, args.min_change_ratio)
+        let result = async {
+            let timeout = Duration::from_secs_f64(args.timeout_s.unwrap_or(10.0).clamp(0.0, 300.0));
+            let report = self
+                .app
+                .wait_for_change(&self.agent, &args.id, timeout, args.min_change_ratio)
+                .await
+                .map_err(mcp_error)?;
+            Ok(Json(report))
+        }
+        .await;
+        self.typed("wait_for_screen_change", &args.id, started, result)
             .await
-            .map_err(mcp_error)?;
-        let baseline = handle.frame();
-        let (changed, ratio, bounds) = match (&frame, &baseline) {
-            (Some(frame), Some(base)) if frame.generation > base.generation => {
-                let diff = image::diff(base, frame);
-                (true, Some(diff.changed_ratio), diff.bounds)
-            }
-            _ => (false, None, None),
-        };
-        Ok(Json(ChangeReport {
-            changed,
-            generation: frame.map_or(0, |frame| frame.generation),
-            changed_ratio: ratio,
-            bounds,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        }))
     }
 
     #[tool(
@@ -363,33 +708,49 @@ impl ArcMcp {
         &self,
         Parameters(args): Parameters<InputArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let handle = self.session(&args.id, Capability::Input)?;
-        let options = InputOptions {
-            coord_space: args.coord_space,
-            wait_settle_ms: Some(args.wait_settle_ms.unwrap_or(250).min(5_000)),
-        };
-        let generation = handle
-            .input(&args.commands, &options)
-            .await
-            .map_err(mcp_error)?;
-        let report = InputReport {
-            generation,
-            commands: args.commands.len(),
-        };
-        if args.return_screenshot.unwrap_or(false) {
-            let capture = handle
-                .screenshot(&ScreenshotOptions::default())
+        let started = Instant::now();
+        let result = async {
+            let handle = self.session(&args.id, Capability::Input)?;
+            self.approve(
+                &args.id,
+                Capability::Input,
+                &summarize(&args.commands),
+                "input",
+                &serde_json::to_value(&args.commands).unwrap_or_default(),
+            )
+            .await?;
+            let options = InputOptions {
+                coord_space: args.coord_space,
+                wait_settle_ms: Some(args.wait_settle_ms.unwrap_or(DEFAULT_SETTLE_MS).min(5_000)),
+            };
+            let outcome = handle
+                .input_traced(&args.commands, &options)
                 .await
                 .map_err(mcp_error)?;
-            let mut result = self.render(capture);
-            result
-                .content
-                .insert(0, ContentBlock::text(json!(report).to_string()));
-            return Ok(result);
+            let report = InputReport {
+                generation: outcome.generation,
+                commands: args.commands.len(),
+                changed_ratio: outcome.changed_ratio,
+                warning: outcome.warning,
+            };
+            if args.return_screenshot.unwrap_or(false) {
+                let capture = handle
+                    .screenshot(&ScreenshotOptions::default())
+                    .await
+                    .map_err(mcp_error)?;
+                let mut result = self.render(capture);
+                result.content.insert(
+                    0,
+                    ContentBlock::text(serde_json::to_string(&report).unwrap_or_default()),
+                );
+                return Ok(result);
+            }
+            Ok(CallToolResult::success(vec![ContentBlock::text(
+                serde_json::to_string(&report).unwrap_or_default(),
+            )]))
         }
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            json!(report).to_string(),
-        )]))
+        .await;
+        self.typed("input", &args.id, started, result).await
     }
 
     #[tool(
@@ -405,28 +766,41 @@ impl ArcMcp {
         &self,
         Parameters(args): Parameters<ClipboardArgs>,
     ) -> Result<Json<ClipboardReport>, McpError> {
-        let handle = self.session(&args.id, Capability::Clipboard)?;
-        let text = match args.action {
-            ClipboardAction::Get => handle
-                .clipboard(ClipboardOp::Get)
-                .await
-                .map_err(mcp_error)?,
-            ClipboardAction::Set => {
-                let text = args.text.ok_or_else(|| {
-                    McpError::invalid_params("`text` is required for action `set`", None)
-                })?;
-                handle
-                    .clipboard(ClipboardOp::Set { text })
+        let started = Instant::now();
+        let result = async {
+            let handle = self.session(&args.id, Capability::Clipboard)?;
+            let text = match args.action {
+                ClipboardAction::Get => handle
+                    .clipboard(ClipboardOp::Get)
                     .await
-                    .map_err(mcp_error)?
-            }
-        };
-        Ok(Json(ClipboardReport { text }))
+                    .map_err(mcp_error)?,
+                ClipboardAction::Set => {
+                    let text = args.text.filter(|text| !text.is_empty()).ok_or_else(|| {
+                        McpError::invalid_params("`text` is required for action `set`", None)
+                    })?;
+                    self.approve(
+                        &args.id,
+                        Capability::Clipboard,
+                        &format!("set the clipboard to {:?}", excerpt(&text)),
+                        "clipboard",
+                        &json!({ "action": "set", "text": text }),
+                    )
+                    .await?;
+                    handle
+                        .clipboard(ClipboardOp::Set { text })
+                        .await
+                        .map_err(mcp_error)?
+                }
+            };
+            Ok(Json(ClipboardReport { text }))
+        }
+        .await;
+        self.typed("clipboard", &args.id, started, result).await
     }
 
     #[tool(
         name = "displays",
-        description = "List the remote displays (RDP and RustDesk can have several).",
+        description = "List the remote displays (RDP and multi-head VNC servers can have several) and where each starts inside the frame.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -437,12 +811,327 @@ impl ArcMcp {
         &self,
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<Json<Vec<DisplayInfo>>, McpError> {
-        Ok(Json(
-            self.session(&args.id, Capability::Displays)?
-                .displays()
+        let started = Instant::now();
+        let result = async {
+            let handle = self.session(&args.id, Capability::Displays)?;
+            Ok(Json(handle.displays().await.map_err(mcp_error)?))
+        }
+        .await;
+        self.typed("displays", &args.id, started, result).await
+    }
+
+    #[tool(
+        name = "find_text",
+        description = "Read the screen with OCR and locate a word or phrase. Returns each occurrence with its centre in display pixels, ready for `input` or `click_text`. Needs tesseract on the gateway.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    async fn find_text(
+        &self,
+        Parameters(args): Parameters<FindTextArgs>,
+    ) -> Result<Json<TextMatches>, McpError> {
+        let started = Instant::now();
+        let result = async {
+            let found = self
+                .app
+                .find_text(
+                    &self.agent,
+                    &args.id,
+                    &args.query,
+                    args.exact.unwrap_or(false),
+                )
                 .await
-                .map_err(mcp_error)?,
-        ))
+                .map_err(mcp_error)?;
+            Ok(Json(found.matches))
+        }
+        .await;
+        self.typed("find_text", &args.id, started, result).await
+    }
+
+    #[tool(
+        name = "click_text",
+        description = "Find text on screen with OCR and click its centre. Returns the match clicked and how much the screen changed afterwards.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn click_text(
+        &self,
+        Parameters(args): Parameters<ClickTextArgs>,
+    ) -> Result<Json<ClickTextReport>, McpError> {
+        let started = Instant::now();
+        let result = async {
+            let handle = self.session(&args.id, Capability::Input)?;
+            let found = self
+                .app
+                .find_text(
+                    &self.agent,
+                    &args.id,
+                    &args.query,
+                    args.exact.unwrap_or(false),
+                )
+                .await
+                .map_err(mcp_error)?;
+            let nth = args.nth.unwrap_or(0);
+            let target = found.matches.matches.get(nth).ok_or_else(|| {
+                McpError::invalid_params(
+                    format!(
+                        "match {nth} of {:?} not found; {} occurrence(s) on screen",
+                        args.query,
+                        found.matches.matches.len()
+                    ),
+                    None,
+                )
+            })?;
+            self.approve(
+                &args.id,
+                Capability::Input,
+                &format!("click \"{}\" at ({},{})", target.text, target.x, target.y),
+                "click_text",
+                &json!({ "query": args.query, "nth": nth }),
+            )
+            .await?;
+            let options = settle(args.wait_settle_ms, 500);
+            let outcome = handle
+                .input_traced(
+                    &[Command::Click {
+                        x: Some(target.x),
+                        y: Some(target.y),
+                        button: args.button,
+                        count: args.count.map(|count| count.clamp(1, 3)),
+                    }],
+                    &options,
+                )
+                .await
+                .map_err(mcp_error)?;
+            Ok(Json(ClickTextReport {
+                clicked: target.clone(),
+                generation: outcome.generation,
+                changed_ratio: outcome.changed_ratio,
+                warning: outcome.warning,
+            }))
+        }
+        .await;
+        self.typed("click_text", &args.id, started, result).await
+    }
+
+    #[tool(
+        name = "wait_for_text",
+        description = "Poll the screen with OCR until a word or phrase appears, or the timeout elapses. Returns its matches, or `found: false`.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn wait_for_text(
+        &self,
+        Parameters(args): Parameters<WaitForTextArgs>,
+    ) -> Result<Json<Value>, McpError> {
+        let started = Instant::now();
+        let result = async {
+            let timeout = Duration::from_secs_f64(args.timeout_s.unwrap_or(20.0).clamp(0.0, 300.0));
+            let found = self
+                .app
+                .wait_for_text(&self.agent, &args.id, &args.query, args.exact.unwrap_or(false), timeout)
+                .await
+                .map_err(mcp_error)?;
+            Ok(Json(match found {
+                Some(found) => json!({ "found": true, "generation": found.matches.generation, "matches": found.matches.matches }),
+                None => json!({ "found": false, "matches": [] }),
+            }))
+        }
+        .await;
+        self.typed("wait_for_text", &args.id, started, result).await
+    }
+
+    #[tool(
+        name = "session_history",
+        description = "The session's recent actions (connect, input, screenshot, clipboard): what was sent, which frame generations came before and after, and how much of the screen changed.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn session_history(
+        &self,
+        Parameters(args): Parameters<SessionArgs>,
+    ) -> Result<Json<Vec<StepRecord>>, McpError> {
+        let started = Instant::now();
+        let result = async {
+            self.app
+                .history(&self.agent, &args.id)
+                .map(Json)
+                .map_err(mcp_error)
+        }
+        .await;
+        self.typed("session_history", &args.id, started, result)
+            .await
+    }
+
+    #[tool(
+        name = "recording_start",
+        description = "Start a QA recording: before/after screenshots of every input call and a copy of every screenshot, written to a directory.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn recording_start(
+        &self,
+        Parameters(args): Parameters<RecordingArgs>,
+    ) -> Result<Json<RecordingReport>, McpError> {
+        let started = Instant::now();
+        let result = async {
+            let (dir, was_running) = self
+                .app
+                .start_recording(
+                    &self.agent,
+                    &args.id,
+                    args.dir.map(std::path::PathBuf::from),
+                )
+                .map_err(mcp_error)?;
+            Ok(Json(RecordingReport {
+                dir: dir.display().to_string(),
+                started: !was_running,
+            }))
+        }
+        .await;
+        self.typed("recording_start", &args.id, started, result)
+            .await
+    }
+
+    #[tool(
+        name = "recording_stop",
+        description = "Stop the QA recording and return its directory.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn recording_stop(
+        &self,
+        Parameters(args): Parameters<SessionArgs>,
+    ) -> Result<Json<Option<String>>, McpError> {
+        let started = Instant::now();
+        let result = async {
+            Ok(Json(
+                self.app
+                    .stop_recording(&self.agent, &args.id)
+                    .map_err(mcp_error)?
+                    .map(|dir| dir.display().to_string()),
+            ))
+        }
+        .await;
+        self.typed("recording_stop", &args.id, started, result)
+            .await
+    }
+
+    #[tool(
+        name = "terminal",
+        description = "Run one command on the device over its SSH connection (the device needs an `ssh` setting) and return stdout, stderr and the exit code. Subject to policy approval when configured.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn terminal(
+        &self,
+        Parameters(args): Parameters<TerminalArgs>,
+    ) -> Result<Json<TerminalReport>, McpError> {
+        let started = Instant::now();
+        let result = async {
+            self.session(&args.id, Capability::Terminal)?;
+            self.approve(
+                &args.id,
+                Capability::Terminal,
+                &format!("run `{}`", args.command),
+                "terminal",
+                &json!({ "command": args.command }),
+            )
+            .await?;
+            let output = self
+                .app
+                .terminal(
+                    &self.agent,
+                    &args.id,
+                    &args.command,
+                    Duration::from_secs_f64(
+                        args.timeout_s
+                            .unwrap_or(30.0)
+                            .clamp(1.0, MAX_TERMINAL_SECONDS),
+                    ),
+                    args.max_output_bytes
+                        .unwrap_or(DEFAULT_TERMINAL_OUTPUT)
+                        .min(1 << 20),
+                )
+                .await
+                .map_err(mcp_error)?;
+            Ok(Json(TerminalReport {
+                command: output.command,
+                exit_code: output.exit_code,
+                stdout: output.stdout,
+                stderr: output.stderr,
+                truncated: output.truncated,
+                timed_out: output.timed_out,
+                duration_ms: output.duration_ms,
+            }))
+        }
+        .await;
+        self.typed("terminal", &args.id, started, result).await
+    }
+
+    #[tool(
+        name = "file_transfer",
+        description = "Copy one file between the gateway's transfer directory and the device over SSH (the device needs an `ssh` setting). Downloads land in the transfer directory on the gateway, not on the agent's machine. Subject to policy approval when configured.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn file_transfer(
+        &self,
+        Parameters(args): Parameters<FileTransferArgs>,
+    ) -> Result<Json<TransferReport>, McpError> {
+        let started = Instant::now();
+        let result = async {
+            self.session(&args.id, Capability::FileTransfer)?;
+            let direction = match args.direction {
+                TransferDirection::Upload => Direction::Upload,
+                TransferDirection::Download => Direction::Download,
+            };
+            self.approve(
+                &args.id,
+                Capability::FileTransfer,
+                &format!("{:?} {} {:?}", args.direction, args.local, args.remote),
+                "file_transfer",
+                &json!({ "direction": args.direction, "local": args.local, "remote": args.remote }),
+            )
+            .await?;
+            let transfer = self
+                .app
+                .file_transfer(&self.agent, &args.id, direction, &args.local, &args.remote)
+                .await
+                .map_err(mcp_error)?;
+            Ok(Json(TransferReport {
+                direction: args.direction,
+                local: transfer.local.display().to_string(),
+                remote: transfer.remote,
+                bytes: transfer.bytes,
+            }))
+        }
+        .await;
+        self.typed("file_transfer", &args.id, started, result).await
     }
 
     #[tool(
@@ -458,15 +1147,17 @@ impl ArcMcp {
         &self,
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<Json<SessionSummary>, McpError> {
-        let handle = self.session(&args.id, Capability::Manage)?;
-        self.check(Some(&handle.endpoint.host), Capability::Connect)?;
-        let handle = self
-            .app
-            .sessions
-            .reconnect(&args.id)
-            .await
-            .map_err(mcp_error)?;
-        Ok(Json(summary(&handle)))
+        let started = Instant::now();
+        let result = async {
+            let summary = self
+                .app
+                .reconnect(&self.agent, &args.id)
+                .await
+                .map_err(mcp_error)?;
+            Ok(Json(summary))
+        }
+        .await;
+        self.typed("reconnect", &args.id, started, result).await
     }
 
     #[tool(
@@ -481,10 +1172,21 @@ impl ArcMcp {
     async fn close_session(
         &self,
         Parameters(args): Parameters<SessionArgs>,
-    ) -> Result<Json<bool>, McpError> {
-        self.session(&args.id, Capability::Manage)?;
-        self.app.sessions.close(&args.id).await.map_err(mcp_error)?;
-        Ok(Json(true))
+    ) -> Result<Json<CloseReport>, McpError> {
+        let started = Instant::now();
+        let id = args.id.clone();
+        let result = async {
+            self.app
+                .close(&self.agent, &args.id)
+                .await
+                .map_err(mcp_error)?;
+            Ok(Json(CloseReport {
+                id: args.id,
+                closed: true,
+            }))
+        }
+        .await;
+        self.typed("close_session", &id, started, result).await
     }
 
     #[tool(
@@ -497,23 +1199,27 @@ impl ArcMcp {
         )
     )]
     async fn close_all_sessions(&self) -> Result<Json<usize>, McpError> {
-        let ids: Vec<String> = self
-            .app
-            .sessions_of(&self.agent)
-            .into_iter()
-            .map(|summary| summary.id)
-            .collect();
-        for id in &ids {
-            self.app.sessions.close(id).await.map_err(mcp_error)?;
-        }
-        Ok(Json(ids.len()))
+        let started = Instant::now();
+        let result = Ok(Json(self.app.close_all(&self.agent).await));
+        self.typed("close_all_sessions", "-", started, result).await
     }
+}
+
+/// Draws the numbered markers for OCR matches onto a copy of the frame.
+fn marked_pixels(
+    frame: &arc_core::Frame,
+    matches: &[TextMatch],
+) -> Result<Arc<[u8]>, arc_core::Error> {
+    let mut pixels = frame.pixels.to_vec();
+    let rects: Vec<arc_core::coords::Rect> = matches.iter().map(|found| found.rect).collect();
+    arc_ocr::draw_marks(frame.width, frame.height, &mut pixels, &rects);
+    Ok(Arc::from(pixels))
 }
 
 #[tool_handler(
     name = "ai-remote-computer",
     version = "0.1.0",
-    instructions = "Remote desktop control for AI agents. Typical flow: list_devices, connect (returns a session id), screenshot, input (click, type, hotkey), wait_for_screen_change, screenshot again, close_session. Screenshots are PNG or JPEG images. Coordinates for input are pixels of the remote display unless coord_space is image, which refers to the last screenshot returned to this session. Sessions stay connected between calls; close them when done.",
+    instructions = "Remote desktop control for AI agents. Typical flow: list_devices, connect (returns a session id), screenshot, input (click, type, hotkey), wait_for_screen_change, screenshot again, close_session. find_text, click_text and wait_for_text read the screen with OCR and address text by its display coordinates; screenshot can mark every occurrence of a text with numbered markers. Coordinates for input are pixels of the remote display unless coord_space is image, which refers to the last screenshot returned to this session. Sessions stay connected between calls; close them when done. terminal and file_transfer use the device's SSH companion when it has one.",
     router = self.tool_router
 )]
 impl ServerHandler for ArcMcp {}

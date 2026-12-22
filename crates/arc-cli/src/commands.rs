@@ -10,7 +10,7 @@ use std::time::Duration;
 use arc_core::backend::{BackendRegistry, Endpoint};
 use arc_core::coords::Rect;
 use arc_core::{GridSpec, ImageFormat, Protocol, ScreenshotOptions, SecretString, SessionManager};
-use arc_server::{Agent, App, ArcMcp, Tokens};
+use arc_server::{Agent, App, ArcMcp, AuditLog, Tokens};
 use arc_store::{Device, DeviceStore, MasterKey};
 use rmcp::ServiceExt;
 
@@ -29,7 +29,8 @@ pub fn backends() -> Arc<BackendRegistry> {
 
 pub async fn serve(args: ServeArgs) -> Result<(), String> {
     let config = config::Config::load(args.config.as_deref())?;
-    let mut tokens = Tokens::from_entries(&config.tokens);
+    let mut tokens =
+        Tokens::from_entries(&config.tokens).map_err(|error| format!("configuration: {error}"))?;
     tokens.extend(Tokens::from_pairs(&args.tokens)?);
     if let Some(source) = &config.source {
         tracing::info!(config = %source.display(), agents = config.policy.agents.len(), "policy loaded");
@@ -40,7 +41,54 @@ pub async fn serve(args: ServeArgs) -> Result<(), String> {
         arc_core::session::DEFAULT_CONNECT_TIMEOUT,
         arc_core::session::DEFAULT_MAX_RECONNECTS,
     ));
-    let app = Arc::new(App::new(sessions.clone(), devices, Arc::new(config.policy)));
+    let config_dir = arc_store::config_dir().map_err(|error| error.to_string())?;
+    let mut app = App::new(sessions.clone(), devices, Arc::new(config.policy))
+        .with_files_dir(
+            args.files_dir
+                .unwrap_or_else(|| config_dir.join("transfer")),
+        )
+        .with_recordings_dir(
+            args.recordings_dir
+                .unwrap_or_else(|| config_dir.join("recordings")),
+        );
+    if let Some(path) = &args.tesseract
+        && !path.is_file()
+    {
+        return Err(format!("--tesseract {}: not a file", path.display()));
+    }
+    let ocr = if args.no_ocr {
+        None
+    } else {
+        args.tesseract
+            .map(arc_ocr::Tesseract::from_path)
+            .or_else(arc_ocr::Tesseract::detect)
+    };
+    if let Some(engine) = ocr {
+        app = app.with_ocr(Arc::new(engine));
+    } else {
+        tracing::info!(
+            "no OCR engine: find_text, click_text and wait_for_text are unavailable (install tesseract)"
+        );
+    }
+    if !args.no_audit {
+        let path = args
+            .audit_file
+            .clone()
+            .unwrap_or_else(|| config_dir.join("audit.log"));
+        match AuditLog::open(&path).await {
+            Ok(audit) => {
+                tracing::info!(path = %path.display(), "audit log");
+                app = app.with_audit(audit);
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot open the audit log {}: {error}; pass --audit-file FILE, or --no-audit to run without an audit log",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let app = Arc::new(app);
 
     match args.http {
         Some(address) => {
@@ -54,7 +102,7 @@ pub async fn serve(args: ServeArgs) -> Result<(), String> {
                     "no tokens configured: loopback HTTP requests run as agent \"anonymous\" without authentication"
                 );
             }
-            let router = arc_server::router(app, Arc::new(tokens));
+            let router = arc_server::router(app, Arc::new(tokens), args.rate_limit);
             let listener = tokio::net::TcpListener::bind(address)
                 .await
                 .map_err(|error| format!("cannot listen on {address}: {error}"))?;
@@ -333,6 +381,8 @@ pub async fn screenshot(args: ScreenshotArgs) -> Result<(), String> {
         grid,
         if_changed_since: None,
         refresh: true,
+        display: args.display,
+        changed_since: None,
     };
     let capture = session.screenshot(&options).await;
     session.close().await;
@@ -380,22 +430,119 @@ fn security_name(kind: u8) -> &'static str {
     match kind {
         1 => "none",
         2 => "VNC authentication (password)",
+        5 => "RSA-AES",
+        6 => "RSA-AES without session encryption",
+        13 => "RSA-AES two-step",
         16 => "Tight",
-        19 => "VeNCrypt",
+        18 => "TLS without server authentication (anonymous)",
+        19 => "VeNCrypt (sub-types carry the authentication)",
         22 => "XVP",
         30 => "Apple Remote Desktop (Diffie-Hellman, user + password)",
         33 => "Apple (digest)",
         35 => "Apple Remote Desktop (user + password)",
         36 => "Apple (password)",
         113 => "MSLogon",
-        129 => "RSA-AES",
+        129 => "RSA-AES-256",
+        130 => "RSA-AES-256 without session encryption",
+        133 => "RSA-AES-256 two-step",
         _ => "unknown",
     }
 }
 
-/// Reports what a VNC or Screen Sharing server offers before any credentials change hands.
+fn rdp_protocol_name(selected: u32) -> &'static str {
+    match selected {
+        0 => "standard RDP security (no TLS)",
+        1 => "TLS",
+        2 => "CredSSP / NLA",
+        4 => "CredSSP / NLA with early user authorization",
+        8 => "RDSTLS",
+        _ => "unknown",
+    }
+}
+
+/// Asks an RDP server which security protocol it picks for this client. This is
+/// the X.224 connection request every RDP client starts with (MS-RDPBCGR 2.2.1.1).
+async fn probe_rdp(address: SocketAddr) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect(address),
+    )
+    .await
+    .map_err(|_| format!("{address}: connection timed out"))?
+    .map_err(|error| format!("{address}: cannot connect: {error}"))?;
+    // TPKT header, X.224 connection request, negotiation request for TLS, CredSSP and
+    // CredSSP with early user authorization.
+    let request = [
+        0x03, 0x00, 0x00, 0x13, 0x0e, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00,
+        0x0b, 0x00, 0x00, 0x00,
+    ];
+    let _ = stream.write_all(&request).await;
+    let mut reply = [0u8; 64];
+    let mut len = 0usize;
+    // Read the TPKT packet: its header carries the total length.
+    let filled = loop {
+        let budget = Duration::from_secs(5);
+        let got = match tokio::time::timeout(budget, stream.read(&mut reply[len..])).await {
+            Ok(Ok(0)) => break len,
+            Ok(Ok(n)) => n,
+            Ok(Err(error)) => return Err(format!("{address}: not an RDP server ({error})")),
+            Err(_) => {
+                return Err(format!(
+                    "{address}: timed out waiting for the X.224 response"
+                ));
+            }
+        };
+        len += got;
+        if len >= 4 && reply[0] == 3 && usize::from(u16::from_be_bytes([reply[2], reply[3]])) <= len
+        {
+            break len;
+        }
+        if len == reply.len() {
+            break len;
+        }
+    };
+    let reply = &reply[..filled];
+    if reply.len() < 11 || reply[0] != 0x03 || reply[5] != 0xd0 {
+        return Err(format!(
+            "{address}: not an RDP server (unexpected X.224 reply {reply:02x?})"
+        ));
+    }
+    if reply[5] == 0xf0 || reply[5] == 0xd1 || reply.len() < 19 {
+        return Err(format!(
+            "{address}: RDP server without protocol negotiation {reply:02x?}"
+        ));
+    }
+    let negotiation_type = reply[11];
+    let selected = u32::from_le_bytes([reply[15], reply[16], reply[17], reply[18]]);
+    match negotiation_type {
+        2 | 3 => {
+            println!(
+                "{address}: RDP server, selected protocol {selected} ({})",
+                rdp_protocol_name(selected)
+            );
+            println!(
+                "  client requests: TLS, CredSSP / NLA, CredSSP with early user authorization"
+            );
+            Ok(())
+        }
+        _ => {
+            let failure = if negotiation_type == 1 {
+                "the server refused the requested protocols"
+            } else {
+                "unknown negotiation response"
+            };
+            Err(format!("{address}: RDP server, {failure} ({reply:02x?})"))
+        }
+    }
+}
+
+/// Reports what a VNC, Screen Sharing or RDP server offers before any credentials change hands.
 pub async fn probe(target: &str, protocol: Protocol) -> Result<(), String> {
     let address = resolve(target, protocol)?;
+    if protocol == Protocol::Rdp {
+        return probe_rdp(address).await;
+    }
     let connect = tokio::time::timeout(
         Duration::from_secs(5),
         tokio::net::TcpStream::connect(address),
@@ -435,11 +582,22 @@ pub async fn probe(target: &str, protocol: Protocol) -> Result<(), String> {
     }
     println!(
         "  client supports: {}",
-        [1u8, 2, 30]
+        [1u8, 2, 18, 19, 30]
             .iter()
             .map(|kind| format!("{kind} ({})", security_name(*kind)))
             .collect::<Vec<_>>()
             .join(", ")
+    );
+    Ok(())
+}
+
+/// Moves the master key that is in use now into the OS keychain.
+pub fn key_store_in_keychain() -> Result<(), String> {
+    let config_dir = arc_store::config_dir().map_err(|error| error.to_string())?;
+    let (key, source) = MasterKey::resolve(&config_dir).map_err(|error| error.to_string())?;
+    key.store_in_keychain().map_err(|error| error.to_string())?;
+    println!(
+        "stored the master key from {source} in the OS keychain; set ARC_MASTER_KEY=keychain to use it"
     );
     Ok(())
 }

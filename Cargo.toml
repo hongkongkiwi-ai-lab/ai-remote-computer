@@ -18,7 +18,9 @@ arc-policy = { path = "crates/arc-policy" }
 arc-backend-vnc = { path = "crates/arc-backend-vnc" }
 arc-backend-rdp = { path = "crates/arc-backend-rdp" }
 arc-backend-rustdesk = { path = "crates/arc-backend-rustdesk" }
+arc-ocr = { path = "crates/arc-ocr" }
 arc-server = { path = "crates/arc-server" }
+arc-ssh = { path = "crates/arc-ssh" }
 
 aes = "0.9"
 async-trait = "0.1"
@@ -37,12 +39,16 @@ md-5 = "0.11"
 num-bigint = "0.5"
 rmcp = { version = "3.16", default-features = false, features = ["server", "macros", "base64", "transport-io", "transport-streamable-http-server"] }
 rpassword = "7"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
 serde_json = "1"
 smallvec = "1"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 tokio-tungstenite = "0.30"
 tokio-util = "0.7"
 toml = "1"

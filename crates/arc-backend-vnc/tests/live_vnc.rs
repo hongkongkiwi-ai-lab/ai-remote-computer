@@ -2,21 +2,27 @@
 //!
 //! ```sh
 //! docker build -t arc-test-vnc tests/fixtures/vnc
-//! docker run -d --rm -p 5901:5900 arc-test-vnc
+//! docker run -d --rm -p 5901:5900 -p 5902:5902 arc-test-vnc
 //! ARC_TEST_VNC=127.0.0.1:5901 ARC_TEST_VNC_PASSWORD=vncpass cargo test -p arc-backend-vnc --test live_vnc -- --ignored --nocapture
 //! ```
 //!
 //! The fixture runs Xvfb with a terminal and a clock. The test checks that the
 //! first screenshot shows a real desktop, then types into the terminal and
 //! waits for the screen to change.
+//!
+//! The fixture's second server speaks TLS through VeNCrypt with a self-signed
+//! certificate and the same password. Set `ARC_TEST_VNC_TLS=127.0.0.1:5902` to
+//! run the TLS tests against it; without it they skip. The plain server stays in
+//! `ARC_TEST_VNC`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_backend_vnc::VncFactory;
-use arc_core::backend::BackendRegistry;
+use arc_backend_vnc::{VncBackend, VncFactory};
+use arc_core::backend::{BackendRegistry, SessionBackend};
+use arc_core::error::Error;
 use arc_core::input::{Command, InputOptions};
 use arc_core::{
     Capture, Endpoint, Frame, Protocol, ScreenshotOptions, SecretString, SessionHandle,
@@ -47,6 +53,56 @@ pub async fn live_session(
         .expect("connect");
     assert_eq!(session.state(), SessionState::Connected);
     (sessions, session)
+}
+
+fn register(registry: &mut BackendRegistry) {
+    registry.register(Arc::new(VncFactory), &[Protocol::Ard]);
+}
+
+fn tls_endpoint(address: &str, password: &str, options: &[(&str, &str)]) -> Endpoint {
+    let (host, port) = address.rsplit_once(':').expect("host:port");
+    let mut endpoint = Endpoint::new(Protocol::Vnc, host);
+    endpoint.port = Some(port.parse().expect("numeric port"));
+    endpoint.password = (!password.is_empty()).then(|| SecretString::new(password));
+    for (key, value) in options {
+        endpoint
+            .options
+            .insert((*key).to_string(), (*value).to_string());
+    }
+    endpoint
+}
+
+async fn connect_error(endpoint: &Endpoint) -> Error {
+    VncBackend::new(endpoint)
+        .unwrap()
+        .connect()
+        .await
+        .expect_err("the connection fails")
+}
+
+/// Screenshots until the desktop is drawn and returns how many colours a sample finds.
+async fn desktop_colours(session: &SessionHandle) -> usize {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let Capture::Image(shot) = session
+            .screenshot(&ScreenshotOptions {
+                max_width: Some(640),
+                ..ScreenshotOptions::default()
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected an image")
+        };
+        let colours = sample_colours(&shot.frame);
+        if colours >= 3 || tokio::time::Instant::now() >= deadline {
+            return colours;
+        }
+        let _ = session
+            .wait_for_change(Duration::from_secs(2), None)
+            .await
+            .unwrap();
+    }
 }
 
 /// Clicks into the terminal, types `text` and waits until the screen differs.
@@ -157,4 +213,126 @@ async fn live_vnc_shows_the_desktop_and_accepts_typing() {
     sessions.close(&session.id).await.unwrap();
     assert_eq!(session.state(), SessionState::Disconnected);
     assert!(sessions.list().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs the fixture's TLS server; see the module documentation"]
+async fn live_vnc_tls_vencrypt_shows_the_desktop_and_checks_the_certificate() {
+    let Ok(address) = std::env::var("ARC_TEST_VNC_TLS") else {
+        println!("skipped: set ARC_TEST_VNC_TLS=host:port");
+        return;
+    };
+    let password = std::env::var("ARC_TEST_VNC_PASSWORD").unwrap_or_default();
+
+    // tls=auto takes VeNCrypt X509VNC over the anonymous types and, by default,
+    // accepts the self-signed certificate while saying which one it was.
+    let (sessions, session) = live_session(tls_endpoint(&address, &password, &[]), register).await;
+    let backend = session.summary().backend;
+    println!("connected: {backend}");
+    let certificate =
+        "VNC Authentication over VeNCrypt X509VNC, TLS certificate CN=arc-test-vnc-tls, sha256:";
+    assert!(backend.contains(certificate), "{backend}");
+    let colours = desktop_colours(&session).await;
+    assert!(
+        colours >= 3,
+        "the desktop should show a terminal and a clock on a blue root, found {colours} sampled colours"
+    );
+    sessions.close(&session.id).await.unwrap();
+    let pin = backend
+        .rsplit("sha256:")
+        .next()
+        .unwrap()
+        .trim_end_matches(')')
+        .to_string();
+    assert_eq!(pin.len(), 64, "{pin}");
+
+    // The pin accepts this certificate, and nothing else.
+    let (pinned_sessions, session) = live_session(
+        tls_endpoint(
+            &address,
+            &password,
+            &[("tls-pin", &format!("sha256:{pin}"))],
+        ),
+        register,
+    )
+    .await;
+    assert!(session.summary().backend.contains(certificate));
+    pinned_sessions.close(&session.id).await.unwrap();
+    let mut other = pin.clone();
+    other.replace_range(0..1, if pin.starts_with('0') { "1" } else { "0" });
+    let error = connect_error(&tls_endpoint(
+        &address,
+        &password,
+        &[("tls-pin", &format!("sha256:{other}"))],
+    ))
+    .await;
+    println!("wrong pin: {error}");
+    assert!(matches!(error, Error::AuthFailed(_)), "{error}");
+    assert!(
+        error.to_string().contains(&format!(
+            "does not match tls-pin: the server presented certificate CN=arc-test-vnc-tls, sha256:{pin}"
+        )),
+        "{error}"
+    );
+
+    // A certificate no system root signed is refused under strict verification.
+    let error = connect_error(&tls_endpoint(
+        &address,
+        &password,
+        &[("tls-verify", "strict")],
+    ))
+    .await;
+    println!("strict: {error}");
+    assert!(matches!(error, Error::AuthFailed(_)), "{error}");
+    assert!(error.to_string().contains("is not trusted"), "{error}");
+
+    // The password is still checked inside TLS.
+    let error = connect_error(&tls_endpoint(&address, "not-the-password", &[])).await;
+    println!("wrong password: {error}");
+    assert!(matches!(error, Error::AuthFailed(_)), "{error}");
+    assert!(!error.to_string().contains("certificate"), "{error}");
+}
+
+#[tokio::test]
+#[ignore = "needs a plain VNC server; see the module documentation"]
+async fn live_vnc_tls_required_refuses_a_plain_server() {
+    let address = std::env::var("ARC_TEST_VNC").expect("set ARC_TEST_VNC=host:port");
+    let password = std::env::var("ARC_TEST_VNC_PASSWORD").unwrap_or_default();
+    let error = connect_error(&tls_endpoint(&address, &password, &[("tls", "required")])).await;
+    println!("tls=required against a plain server: {error}");
+    assert!(matches!(error, Error::InvalidArgument(_)), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("tls=required but the server offers no TLS security type (types: 2)"),
+        "{error}"
+    );
+    // `auto` keeps connecting to it in the clear.
+    let (sessions, session) = live_session(
+        tls_endpoint(&address, &password, &[("tls", "auto")]),
+        register,
+    )
+    .await;
+    assert!(
+        session.summary().backend.contains("VNC Authentication)"),
+        "{}",
+        session.summary().backend
+    );
+    sessions.close(&session.id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs the fixture's TLS server; see the module documentation"]
+async fn live_vnc_tls_off_is_refused_by_the_tls_only_server() {
+    // x11vnc -ssl offers VeNCrypt and anonymous TLS only, so with TLS off there is
+    // nothing this client can speak: the connection fails instead of downgrading.
+    let Ok(address) = std::env::var("ARC_TEST_VNC_TLS") else {
+        println!("skipped: set ARC_TEST_VNC_TLS=host:port");
+        return;
+    };
+    let password = std::env::var("ARC_TEST_VNC_PASSWORD").unwrap_or_default();
+    let error = connect_error(&tls_endpoint(&address, &password, &[("tls", "off")])).await;
+    println!("tls=off: {error}");
+    assert!(matches!(error, Error::AuthFailed(_)), "{error}");
+    assert!(error.to_string().contains("server offers"), "{error}");
 }

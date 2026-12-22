@@ -534,6 +534,8 @@ impl SessionBackend for RustdeskBackend {
                 )));
             };
             displays.push(DisplayInfo {
+                x: 0,
+                y: 0,
                 id: u32::try_from(id).unwrap_or(u32::MAX),
                 width: u32::try_from(width).unwrap_or(u32::MAX),
                 height: u32::try_from(height).unwrap_or(u32::MAX),

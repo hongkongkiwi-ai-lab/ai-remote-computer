@@ -22,5 +22,13 @@ thiserror.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
 
+# The OS keychain is used by default on macOS and Windows only: Linux stores
+# have no session-persistent keychain without a desktop session.
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "4", default-features = false, features = ["v1"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "4", default-features = false, features = ["v1"] }
+
 [lints]
 workspace = true

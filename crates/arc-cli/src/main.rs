@@ -39,16 +39,28 @@ enum Command {
     },
     /// Capture a single screenshot from a device or an ad-hoc endpoint.
     Screenshot(ScreenshotArgs),
-    /// Identify a VNC or macOS Screen Sharing server: protocol version and authentication types.
+    /// Identify a VNC, macOS Screen Sharing or RDP server: what it offers before any credentials are sent.
     Probe {
         /// `host[:port]`.
         target: String,
-        /// Display for the report; both VNC and Screen Sharing speak RFB.
+        /// vnc, ard or rdp; both VNC and Screen Sharing speak RFB.
         #[arg(long, default_value = "vnc")]
         protocol: Protocol,
     },
     /// Check the configuration, device store and backends.
     Doctor,
+    /// Manage the master key of the device store.
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum KeyCommand {
+    /// Store the master key that is in use now (key file, environment variable or command) in the OS keychain,
+    /// so that ARC_MASTER_KEY=keychain can replace the other sources. macOS and Windows only.
+    StoreInKeychain,
 }
 
 #[derive(Args)]
@@ -68,6 +80,27 @@ pub struct ServeArgs {
     /// Most sessions open at once.
     #[arg(long, default_value_t = 8, value_name = "N")]
     pub max_sessions: usize,
+    /// HTTP requests per agent per minute; 0 turns the limit off.
+    #[arg(long, default_value_t = arc_server::DEFAULT_RATE_LIMIT, value_name = "N")]
+    pub rate_limit: u32,
+    /// The only directory file transfers read from and write to (default: `transfer` in the configuration directory).
+    #[arg(long, value_name = "DIR")]
+    pub files_dir: Option<PathBuf>,
+    /// Parent directory for recordings (default: `recordings` in the configuration directory).
+    #[arg(long, value_name = "DIR")]
+    pub recordings_dir: Option<PathBuf>,
+    /// Write the audit log here (default: `audit.log` in the configuration directory).
+    #[arg(long, value_name = "FILE")]
+    pub audit_file: Option<PathBuf>,
+    /// Do not write an audit log. Otherwise `arc serve` refuses to start when the audit log cannot be opened.
+    #[arg(long)]
+    pub no_audit: bool,
+    /// Use this tesseract binary for OCR; by default it is looked up on PATH.
+    #[arg(long, value_name = "PATH")]
+    pub tesseract: Option<PathBuf>,
+    /// Do not use OCR, even when tesseract is installed.
+    #[arg(long)]
+    pub no_ocr: bool,
 }
 
 #[derive(Subcommand)]
@@ -150,6 +183,9 @@ pub struct ScreenshotArgs {
     /// Draw a reference grid with this many columns,rows.
     #[arg(long, value_name = "COLS,ROWS")]
     pub grid: Option<String>,
+    /// Only this display, as listed by the session (RDP and multi-head VNC servers can have several).
+    #[arg(long)]
+    pub display: Option<u32>,
 }
 
 impl ScreenshotArgs {
@@ -190,6 +226,9 @@ async fn main() -> ExitCode {
         Command::Screenshot(args) => commands::screenshot(args).await,
         Command::Probe { target, protocol } => commands::probe(&target, protocol).await,
         Command::Doctor => commands::doctor().await,
+        Command::Key { command } => match command {
+            KeyCommand::StoreInKeychain => commands::key_store_in_keychain(),
+        },
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

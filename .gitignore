@@ -10,3 +10,6 @@
 # Scratch output from `arc screenshot`
 /shot-*.png
 /shot-*.jpg
+# libFuzzer build output and crash inputs
+/fuzz/target
+/fuzz/artifacts

@@ -451,12 +451,13 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let (first, source) = MasterKey::resolve(dir.path()).unwrap();
+        let (first, source) = MasterKey::resolve_with(dir.path(), crate::KeyBackend::File).unwrap();
         assert_eq!(
             source,
             KeySource::Generated(dir.path().join(crate::key::KEY_FILE_NAME))
         );
-        let (second, source) = MasterKey::resolve(dir.path()).unwrap();
+        let (second, source) =
+            MasterKey::resolve_with(dir.path(), crate::KeyBackend::File).unwrap();
         assert_eq!(
             source,
             KeySource::File(dir.path().join(crate::key::KEY_FILE_NAME))

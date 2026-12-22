@@ -1,7 +1,8 @@
 //! Session supervision: connect timeouts, automatic reconnects, screenshots and input.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -71,6 +72,14 @@ pub struct ScreenshotOptions {
     /// Ask the remote for a complete fresh frame first (default `true`).
     #[serde(default = "default_true")]
     pub refresh: bool,
+    /// Only this display, as listed by `SessionBackend::displays`.
+    #[serde(default)]
+    pub display: Option<u32>,
+    /// Crop to the pixels that changed since the frame with this generation
+    /// (a generation returned by an earlier `screenshot`). `unchanged` when
+    /// nothing changed.
+    #[serde(default)]
+    pub changed_since: Option<u64>,
 }
 
 fn default_jpeg_quality() -> u8 {
@@ -91,6 +100,8 @@ impl Default for ScreenshotOptions {
             grid: None,
             if_changed_since: None,
             refresh: true,
+            display: None,
+            changed_since: None,
         }
     }
 }
@@ -106,6 +117,93 @@ pub struct CapturedImage {
     pub height: u32,
     /// Maps image pixels back to frame pixels.
     pub map: ImageMap,
+    /// Set when the image was cropped to a change (`changed_since`).
+    pub changed: Option<ChangedRegion>,
+}
+
+/// Pixels that differ between two frames.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ChangedRegion {
+    pub bounds: Rect,
+    /// Fraction of pixels that differ.
+    pub ratio: f64,
+}
+
+/// One recorded action of a session, for `session_history`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StepRecord {
+    pub seq: u64,
+    /// Unix time in milliseconds.
+    pub at_ms: u64,
+    /// `connect`, `input`, `screenshot`, `clipboard` or `close`.
+    pub action: String,
+    pub summary: String,
+    pub generation_before: Option<u64>,
+    pub generation_after: Option<u64>,
+    pub changed_ratio: Option<f64>,
+    pub duration_ms: u64,
+    pub warning: Option<String>,
+}
+
+/// What an input call did to the screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputOutcome {
+    pub generation: u64,
+    /// Fraction of pixels that differ between the frames before and after the
+    /// input, when a settle wait was requested.
+    pub changed_ratio: Option<f64>,
+    /// Set when the same commands were sent several times without any effect.
+    pub warning: Option<String>,
+}
+
+const HISTORY_LIMIT: usize = 64;
+/// Screenshots whose frames stay available for `changed_since`.
+const SERVED_LIMIT: usize = 8;
+/// Creates `dir` with its parents, readable by the owner only where the
+/// platform has file modes.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Leaves a recording file readable by its owner only, where the platform has
+/// file modes.
+fn make_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(path = %path.display(), %error, "cannot restrict the recording file");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Identical input batches with no effect before a warning is raised.
+const LOOP_THRESHOLD: usize = 3;
+/// Smallest share of changed pixels that counts as an input having had an
+/// effect. Below it only a caret, a clock or another animation moved.
+const MIN_EFFECT_RATIO: f64 = 0.0002;
+
+#[derive(Default)]
+struct Trace {
+    steps: VecDeque<StepRecord>,
+    next_seq: u64,
+    /// The last input batches and whether the screen changed after each.
+    recent_inputs: VecDeque<(String, bool)>,
+    recording: Option<Recording>,
+}
+
+struct Recording {
+    dir: PathBuf,
+    files: u32,
 }
 
 /// Where an image pixel lands in the frame it was rendered from.
@@ -149,6 +247,7 @@ impl CapturedImage {
             width,
             height,
             map: ImageMap::identity(),
+            changed: None,
         })
     }
 
@@ -184,6 +283,7 @@ impl CapturedImage {
             ImageFormat::Jpeg => image::encode_jpeg(&rendered, opts.jpeg_quality)?,
         };
         Ok(Self {
+            changed: None,
             frame: source,
             data,
             mime: opts.format.mime(),
@@ -326,6 +426,16 @@ impl SessionManager {
             .insert(handle.id.clone(), handle.clone());
         match receiver.await {
             Ok(Ok(())) => {
+                handle
+                    .record(
+                        "connect",
+                        handle.endpoint.address(),
+                        (None, handle.backend.frame().map(|f| f.generation)),
+                        None,
+                        None,
+                        std::time::Instant::now(),
+                    )
+                    .await;
                 info!(session = %handle.id, protocol = %handle.endpoint.protocol, endpoint = %handle.endpoint.address(), "session connected");
                 Ok(handle)
             }
@@ -427,6 +537,9 @@ pub struct SessionHandle {
     stop: watch::Sender<u64>,
     pointer: Mutex<Point>,
     last_image: Mutex<Option<ImageMap>>,
+    /// Frames handed out by `screenshot`, newest last.
+    served: Mutex<VecDeque<Arc<Frame>>>,
+    trace: Mutex<Trace>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -449,6 +562,8 @@ impl SessionHandle {
             stop: watch::channel(0).0,
             pointer: Mutex::new(Point::default()),
             last_image: Mutex::new(None),
+            served: Mutex::new(VecDeque::new()),
+            trace: Mutex::new(Trace::default()),
             task: Mutex::new(None),
         }
     }
@@ -493,17 +608,116 @@ impl SessionHandle {
         } else {
             self.backend.frame().ok_or_else(|| self.not_connected())?
         };
+        self.render_frame(frame, opts).await
+    }
+
+    /// Waits for the newest frame and returns it as is, so that a reader such
+    /// as OCR looks at the screen without changing what the agent was last shown.
+    pub async fn fresh_frame(&self) -> Result<Frame> {
+        self.require_connected()?;
+        self.backend.refresh(REFRESH_TIMEOUT).await
+    }
+
+    /// Renders a frame the caller already holds (for example one it drew
+    /// markers on) with the crop, display, change and scale options applied.
+    pub async fn render_frame(&self, frame: Frame, opts: &ScreenshotOptions) -> Result<Capture> {
+        self.require_connected()?;
         if opts.if_changed_since == Some(frame.generation) {
             return Ok(Capture::Unchanged {
                 generation: frame.generation,
             });
         }
-        let image = CapturedImage::render(frame, opts)?;
+        let started = std::time::Instant::now();
+        let mut crop = opts.crop;
+        if let Some(display) = opts.display {
+            let region = self.display_region(display).await?;
+            crop = crop.map_or(Some(region), |c| c.intersection(region));
+        }
+        let mut changed = None;
+        if let Some(since) = opts.changed_since {
+            let base = self.served_frame(since).ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "generation {since} is no longer retained; use the generation of a recent screenshot"
+                ))
+            })?;
+            let diff = image::diff(&base, &frame);
+            let Some(bounds) = diff.bounds else {
+                return Ok(Capture::Unchanged {
+                    generation: frame.generation,
+                });
+            };
+            crop = crop.map_or(Some(bounds), |c| c.intersection(bounds));
+            if crop.is_none() {
+                return Ok(Capture::Unchanged {
+                    generation: frame.generation,
+                });
+            }
+            changed = Some(ChangedRegion {
+                bounds,
+                ratio: diff.changed_ratio,
+            });
+        }
+        let mut image = CapturedImage::render(
+            frame,
+            &ScreenshotOptions {
+                crop,
+                ..opts.clone()
+            },
+        )?;
+        image.changed = changed;
         *self
             .last_image
             .lock()
             .map_err(|_| Error::Backend("session image lock poisoned".into()))? = Some(image.map);
+        {
+            let mut served = self
+                .served
+                .lock()
+                .map_err(|_| Error::Backend("served frames lock poisoned".into()))?;
+            served.push_back(Arc::new(image.frame.clone()));
+            while served.len() > SERVED_LIMIT {
+                served.pop_front();
+            }
+        }
+        self.record(
+            "screenshot",
+            format!("{}x{} image", image.width, image.height),
+            (None, Some(image.frame.generation)),
+            None,
+            None,
+            started,
+        )
+        .await;
+        if let Some(dir) = self.recording_dir() {
+            self.write_recording(&dir, "screenshot", &image.data, image.mime)
+                .await;
+        }
         Ok(Capture::Image(image))
+    }
+
+    async fn display_region(&self, display: u32) -> Result<Rect> {
+        let info = self
+            .backend
+            .displays()
+            .await?
+            .into_iter()
+            .find(|info| info.id == display)
+            .ok_or_else(|| Error::InvalidArgument(format!("session has no display {display}")))?;
+        Ok(Rect {
+            x: info.x,
+            y: info.y,
+            width: info.width,
+            height: info.height,
+        })
+    }
+
+    fn served_frame(&self, generation: u64) -> Option<Frame> {
+        self.served
+            .lock()
+            .ok()?
+            .iter()
+            .find(|frame| frame.generation == generation)
+            .map(|frame| (**frame).clone())
     }
 
     /// Waits until no new frame has arrived for `quiet`, but at most `max`.
@@ -530,7 +744,25 @@ impl SessionHandle {
     /// Runs commands in order. Returns the frame generation observed after the
     /// optional settle wait.
     pub async fn input(&self, commands: &[Command], opts: &InputOptions) -> Result<u64> {
+        Ok(self.input_traced(commands, opts).await?.generation)
+    }
+
+    /// Like [`SessionHandle::input`], also reporting whether the screen changed
+    /// and whether the same input is being repeated without effect.
+    pub async fn input_traced(
+        &self,
+        commands: &[Command],
+        opts: &InputOptions,
+    ) -> Result<InputOutcome> {
         self.require_connected()?;
+        let started = std::time::Instant::now();
+        let recording = self.recording_dir().is_some();
+        let before = if opts.wait_settle_ms.is_some_and(|ms| ms > 0) || recording {
+            self.backend.frame()
+        } else {
+            None
+        };
+        let fingerprint = serde_json::to_string(commands).unwrap_or_default();
         let map = match opts.coord_space {
             CoordSpace::Frame => ImageMap::identity(),
             CoordSpace::Image => self
@@ -573,9 +805,189 @@ impl SessionHandle {
             .lock()
             .map_err(|_| Error::Backend("pointer lock poisoned".into()))? = pointer;
         let generation = self.backend.frame().map_or(0, |f| f.generation);
-        match opts.wait_settle_ms.filter(|ms| *ms > 0) {
-            Some(settle) => self.settle_after_input(settle).await,
-            None => Ok(generation),
+        let generation = match opts.wait_settle_ms.filter(|ms| *ms > 0) {
+            Some(settle) => self.settle_after_input(settle).await?,
+            None => generation,
+        };
+        let after = self.backend.frame();
+        let changed_ratio = match (&before, &after) {
+            (Some(before), Some(after)) if after.generation != before.generation => {
+                Some(image::diff(before, after).changed_ratio)
+            }
+            _ => None,
+        };
+        let effect = match (&before, &after) {
+            (Some(before), Some(after)) if after.generation != before.generation => {
+                changed_ratio.is_none_or(|ratio| ratio >= MIN_EFFECT_RATIO)
+            }
+            // Without a frame from before the input there is nothing to compare.
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        let warning = self
+            .trace
+            .lock()
+            .map_err(|_| Error::Backend("trace lock poisoned".into()))
+            .ok()
+            .and_then(|mut trace| {
+                trace.recent_inputs.push_back((fingerprint.clone(), effect));
+                while trace.recent_inputs.len() > SERVED_LIMIT {
+                    trace.recent_inputs.pop_front();
+                }
+                let repeats = trace
+                    .recent_inputs
+                    .iter()
+                    .rev()
+                    .take_while(|(seen, effect)| seen == &fingerprint && !effect)
+                    .count();
+                (repeats >= LOOP_THRESHOLD).then(|| {
+                    format!(
+                        "no visible effect after {repeats} identical attempts; the input may be going to another window, or the coordinates are off"
+                    )
+                })
+            });
+        let summary = format!("{} command(s)", commands.len());
+        self.record(
+            "input",
+            summary,
+            (before.as_ref().map(|f| f.generation), Some(generation)),
+            changed_ratio,
+            warning.clone(),
+            started,
+        )
+        .await;
+        if let Some(dir) = self.recording_dir() {
+            let commands = serde_json::to_string(&commands).unwrap_or_default();
+            let before = before.filter(|_| recording);
+            let after = after.filter(|_| recording);
+            self.write_recording(&dir, "input", commands.as_bytes(), "application/json")
+                .await;
+            if let Some(frame) = &before {
+                self.write_recording(&dir, "before", &image::encode_png(frame)?, "image/png")
+                    .await;
+            }
+            if let Some(frame) = &after {
+                self.write_recording(&dir, "after", &image::encode_png(frame)?, "image/png")
+                    .await;
+            }
+        }
+        Ok(InputOutcome {
+            generation,
+            changed_ratio,
+            warning,
+        })
+    }
+
+    /// The session's recent actions, oldest first.
+    pub fn history(&self) -> Vec<StepRecord> {
+        self.trace
+            .lock()
+            .map(|trace| trace.steps.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Starts, or restarts, a recording of before/after screenshots and input
+    /// commands under `dir`, or a fresh directory by default. Returns the
+    /// directory and whether a recording was already running. A `dir` that
+    /// holds files is refused: recordings never overwrite earlier ones.
+    pub fn start_recording(&self, dir: Option<PathBuf>) -> Result<(PathBuf, bool)> {
+        let dir = dir.unwrap_or_else(|| {
+            std::env::temp_dir()
+                .join("arc-recordings")
+                .join(format!("{}-{}", self.id, unix_ms()))
+        });
+        if dir.exists()
+            && std::fs::read_dir(&dir)
+                .map_err(Error::from_io)?
+                .next()
+                .is_some()
+        {
+            return Err(Error::InvalidArgument(format!(
+                "recording directory {} is not empty; recordings never overwrite earlier files",
+                dir.display()
+            )));
+        }
+        create_private_dir(&dir).map_err(Error::from_io)?;
+        let mut trace = self
+            .trace
+            .lock()
+            .map_err(|_| Error::Backend("trace lock poisoned".into()))?;
+        let was_running = trace
+            .recording
+            .replace(Recording {
+                dir: dir.clone(),
+                files: 0,
+            })
+            .is_some();
+        Ok((dir, was_running))
+    }
+
+    /// Stops recording and returns its directory.
+    pub fn stop_recording(&self) -> Option<PathBuf> {
+        self.trace
+            .lock()
+            .ok()?
+            .recording
+            .take()
+            .map(|recording| recording.dir)
+    }
+
+    fn recording_dir(&self) -> Option<PathBuf> {
+        self.trace
+            .lock()
+            .ok()?
+            .recording
+            .as_ref()
+            .map(|r| r.dir.clone())
+    }
+
+    async fn record(
+        &self,
+        action: &str,
+        summary: String,
+        // Frame generations before and after the step.
+        generations: (Option<u64>, Option<u64>),
+        changed_ratio: Option<f64>,
+        warning: Option<String>,
+        started: std::time::Instant,
+    ) {
+        let Ok(mut trace) = self.trace.lock() else {
+            return;
+        };
+        let seq = trace.next_seq + 1;
+        trace.next_seq = seq;
+        trace.steps.push_back(StepRecord {
+            seq,
+            at_ms: unix_ms(),
+            action: action.to_string(),
+            summary,
+            generation_before: generations.0,
+            generation_after: generations.1,
+            changed_ratio,
+            duration_ms: started.elapsed().as_millis() as u64,
+            warning,
+        });
+        while trace.steps.len() > HISTORY_LIMIT {
+            trace.steps.pop_front();
+        }
+    }
+
+    async fn write_recording(&self, dir: &Path, label: &str, data: &[u8], mime: &str) {
+        let index = self.trace.lock().ok().and_then(|mut trace| {
+            let recording = trace.recording.as_mut()?;
+            recording.files += 1;
+            Some(recording.files)
+        });
+        let Some(index) = index else {
+            return;
+        };
+        let extension = mime.rsplit('/').next().unwrap_or("bin");
+        let path = dir.join(format!("{index:04}-{label}.{extension}"));
+        match tokio::fs::write(&path, data).await {
+            Ok(()) => make_private(&path),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "cannot write recording file");
+            }
         }
     }
 
@@ -627,7 +1039,22 @@ impl SessionHandle {
 
     pub async fn clipboard(&self, op: ClipboardOp) -> Result<Option<String>> {
         self.require_connected()?;
-        self.backend.clipboard(op).await
+        let started = std::time::Instant::now();
+        let action = match op {
+            ClipboardOp::Get => "get",
+            ClipboardOp::Set { .. } => "set",
+        };
+        let result = self.backend.clipboard(op).await;
+        self.record(
+            "clipboard",
+            action.to_string(),
+            (None, None),
+            None,
+            None,
+            started,
+        )
+        .await;
+        result
     }
 
     pub async fn displays(&self) -> Result<Vec<DisplayInfo>> {
@@ -749,6 +1176,12 @@ async fn attempt_connection(
     }
 }
 
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
 fn new_session_id() -> Result<String> {
     let mut bytes = [0u8; 6];
     getrandom::fill(&mut bytes)
@@ -760,7 +1193,9 @@ fn new_session_id() -> Result<String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::err_expect)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use tokio::sync::Notify;
@@ -769,22 +1204,15 @@ mod tests {
     use crate::backend::{BackendCapabilities, BackendFactory};
     use crate::input::{ButtonState, PointerButton};
 
-    /// A backend whose frames are driven by the test. Everything it receives is
-    /// appended to the shared `log`.
+    /// The newest frame, shared between a test and the backend it drives.
+    type SharedFrame = Arc<Mutex<Option<Frame>>>;
+
+    /// A backend whose frames are driven by the test through a `SharedFrame`.
     struct FakeBackend {
         up: bool,
-        generation: AtomicU64,
-        frame: Mutex<Option<Frame>>,
+        frame: SharedFrame,
         closed: Notify,
         log: Arc<Mutex<Vec<InputEvent>>>,
-    }
-
-    impl FakeBackend {
-        fn publish(&self, pixel: [u8; 4]) {
-            let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-            let frame = Frame::new(4, 4, generation, Arc::from(pixel.repeat(16))).unwrap();
-            *self.frame.lock().unwrap() = Some(frame);
-        }
     }
 
     #[async_trait]
@@ -801,9 +1229,6 @@ mod tests {
         async fn connect(&self) -> Result<()> {
             if !self.up {
                 return Err(Error::AuthFailed("bad password".into()));
-            }
-            if self.frame.lock().unwrap().is_none() {
-                self.publish([0, 0, 0, 255]);
             }
             Ok(())
         }
@@ -824,13 +1249,26 @@ mod tests {
                 .ok_or_else(|| Error::NotConnected("down".into()))
         }
         async fn displays(&self) -> Result<Vec<DisplayInfo>> {
-            Ok(vec![DisplayInfo {
-                id: 0,
-                width: 4,
-                height: 4,
-                name: "0".into(),
-                primary: true,
-            }])
+            Ok(vec![
+                DisplayInfo {
+                    x: 0,
+                    y: 0,
+                    id: 0,
+                    width: 2,
+                    height: 4,
+                    name: "0".into(),
+                    primary: true,
+                },
+                DisplayInfo {
+                    x: 2,
+                    y: 0,
+                    id: 1,
+                    width: 2,
+                    height: 4,
+                    name: "1".into(),
+                    primary: false,
+                },
+            ])
         }
         async fn input(&self, events: &[InputEvent]) -> Result<()> {
             self.log.lock().unwrap().extend_from_slice(events);
@@ -845,8 +1283,23 @@ mod tests {
         async fn disconnect(&self) {}
     }
 
+    /// Publishes a 4x4 frame filled with `pixel(x, y)` and a new generation.
+    fn publish(frame: &SharedFrame, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Frame {
+        let generation = frame.lock().unwrap().as_ref().map_or(0, |f| f.generation) + 1;
+        let mut pixels = Vec::with_capacity(64);
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                pixels.extend_from_slice(&pixel(x, y));
+            }
+        }
+        let next = Frame::new(4, 4, generation, Arc::from(pixels)).unwrap();
+        *frame.lock().unwrap() = Some(next.clone());
+        next
+    }
+
     struct FakeFactory {
         up: Arc<AtomicBool>,
+        frame: SharedFrame,
         log: Arc<Mutex<Vec<InputEvent>>>,
     }
 
@@ -858,34 +1311,46 @@ mod tests {
         async fn create(&self, _: &Endpoint) -> Result<Arc<dyn SessionBackend>> {
             Ok(Arc::new(FakeBackend {
                 up: self.up.load(Ordering::SeqCst),
-                generation: AtomicU64::new(0),
-                frame: Mutex::new(None),
+                frame: self.frame.clone(),
                 closed: Notify::new(),
                 log: self.log.clone(),
             }))
         }
     }
 
-    fn manager(up: bool) -> (SessionManager, Arc<Mutex<Vec<InputEvent>>>) {
+    /// A manager whose backend frames live in the returned `SharedFrame`.
+    fn manager(up: bool) -> (SessionManager, Arc<Mutex<Vec<InputEvent>>>, SharedFrame) {
+        let frame: SharedFrame = Arc::new(Mutex::new(None));
+        publish(&frame, |_, _| [0, 0, 0, 255]);
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut registry = BackendRegistry::new();
         registry.register(
             Arc::new(FakeFactory {
                 up: Arc::new(AtomicBool::new(up)),
+                frame: frame.clone(),
                 log: log.clone(),
             }),
             &[],
         );
-        (SessionManager::new(Arc::new(registry)), log)
+        (SessionManager::new(Arc::new(registry)), log, frame)
     }
 
     fn endpoint() -> Endpoint {
         Endpoint::new(Protocol::Vnc, "127.0.0.1")
     }
 
+    async fn image(session: &SessionHandle, options: &ScreenshotOptions) -> CapturedImage {
+        match session.screenshot(options).await.unwrap() {
+            Capture::Image(image) => image,
+            Capture::Unchanged { generation } => {
+                panic!("expected an image, got unchanged generation {generation}")
+            }
+        }
+    }
+
     #[tokio::test]
     async fn connect_reports_failure_and_keeps_the_reason() {
-        let (manager, _) = manager(false);
+        let (manager, _, _) = manager(false);
         let err = manager.connect(endpoint()).await.err().expect("refused");
         assert!(matches!(err, Error::ConnectFailed { .. }), "{err}");
         let sessions = manager.list();
@@ -902,19 +1367,17 @@ mod tests {
 
     #[tokio::test]
     async fn screenshot_tracks_generation_and_scaling() {
-        let (manager, _) = manager(true);
+        let (manager, _, _) = manager(true);
         let session = manager.connect(endpoint()).await.unwrap();
         assert_eq!(session.state(), SessionState::Connected);
-        let Capture::Image(image) = session
-            .screenshot(&ScreenshotOptions {
+        let image = image(
+            &session,
+            &ScreenshotOptions {
                 max_width: Some(2),
                 ..ScreenshotOptions::default()
-            })
-            .await
-            .unwrap()
-        else {
-            panic!("expected an image");
-        };
+            },
+        )
+        .await;
         assert_eq!((image.width, image.height), (2, 2));
         assert_eq!(image.map.scale_x, 2.0);
         assert!(matches!(
@@ -925,13 +1388,13 @@ mod tests {
                 })
                 .await
                 .unwrap(),
-            Capture::Unchanged { generation: 1 }
+            Capture::Unchanged { generation } if generation == 1
         ));
     }
 
     #[tokio::test]
     async fn input_uses_frame_coordinates_by_default() {
-        let (manager, log) = manager(true);
+        let (manager, log, _) = manager(true);
         let session = manager.connect(endpoint()).await.unwrap();
         let click: Command = serde_json::from_str(r#"{"type":"click","x":3,"y":1}"#).unwrap();
         session
@@ -951,16 +1414,17 @@ mod tests {
 
     #[tokio::test]
     async fn input_maps_image_coordinates_back_to_the_frame() {
-        let (manager, log) = manager(true);
+        let (manager, log, _) = manager(true);
         let session = manager.connect(endpoint()).await.unwrap();
         // A 4x4 frame rendered at 2x2: one image pixel spans two frame pixels.
-        session
-            .screenshot(&ScreenshotOptions {
+        image(
+            &session,
+            &ScreenshotOptions {
                 max_width: Some(2),
                 ..ScreenshotOptions::default()
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await;
         let click: Command = serde_json::from_str(r#"{"type":"click","x":1,"y":0}"#).unwrap();
         session
             .input(
@@ -977,7 +1441,7 @@ mod tests {
 
     #[tokio::test]
     async fn image_coordinates_need_a_screenshot_first() {
-        let (manager, _) = manager(true);
+        let (manager, _, _) = manager(true);
         let session = manager.connect(endpoint()).await.unwrap();
         let err = session
             .input(
@@ -993,7 +1457,7 @@ mod tests {
 
     #[tokio::test]
     async fn close_stops_a_connected_session() {
-        let (manager, _) = manager(true);
+        let (manager, _, _) = manager(true);
         let session = manager.connect(endpoint()).await.unwrap();
         assert!(
             session
@@ -1010,5 +1474,222 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn screenshot_of_one_display_is_cropped_to_it() {
+        let (manager, _, _) = manager(true);
+        let session = manager.connect(endpoint()).await.unwrap();
+        let shot = image(
+            &session,
+            &ScreenshotOptions {
+                display: Some(1),
+                ..ScreenshotOptions::default()
+            },
+        )
+        .await;
+        assert_eq!((shot.width, shot.height), (2, 4));
+        assert_eq!((shot.map.origin_x, shot.map.scale_x), (2.0, 1.0));
+        assert!(shot.changed.is_none());
+        // Coordinates in that image map back to the display's part of the frame.
+        let Point { x, y } = shot.map.frame_point(1, 3);
+        assert_eq!((x, y), (3, 3));
+        let err = session
+            .screenshot(&ScreenshotOptions {
+                display: Some(7),
+                ..ScreenshotOptions::default()
+            })
+            .await
+            .err()
+            .expect("no such display");
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn screenshot_cropped_to_what_changed_since_an_earlier_one() {
+        let (manager, _, frame) = manager(true);
+        let session = manager.connect(endpoint()).await.unwrap();
+        let first = image(&session, &ScreenshotOptions::default()).await;
+        let err = session
+            .screenshot(&ScreenshotOptions {
+                changed_since: Some(first.frame.generation + 5),
+                ..ScreenshotOptions::default()
+            })
+            .await
+            .err()
+            .expect("unknown generation");
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+        // Nothing changed since the first screenshot.
+        assert!(matches!(
+            session
+                .screenshot(&ScreenshotOptions {
+                    changed_since: Some(first.frame.generation),
+                    ..ScreenshotOptions::default()
+                })
+                .await
+                .unwrap(),
+            Capture::Unchanged { generation } if generation == first.frame.generation
+        ));
+        // One pixel changes: the next screenshot is just that pixel.
+        publish(&frame, |x, y| {
+            if (x, y) == (3, 3) {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 0, 255]
+            }
+        });
+        let changed = image(
+            &session,
+            &ScreenshotOptions {
+                changed_since: Some(first.frame.generation),
+                ..ScreenshotOptions::default()
+            },
+        )
+        .await;
+        assert_eq!((changed.width, changed.height), (1, 1));
+        assert_eq!(changed.map.frame_point(0, 0), Point { x: 3, y: 3 });
+        let region = changed.changed.expect("changed region");
+        assert_eq!(
+            region.bounds,
+            Rect {
+                x: 3,
+                y: 3,
+                width: 1,
+                height: 1
+            }
+        );
+        assert!((region.ratio - 1.0 / 16.0).abs() < 1e-9);
+        // Combined with a display crop the change lies outside of, nothing is returned.
+        assert!(matches!(
+            session
+                .screenshot(&ScreenshotOptions {
+                    display: Some(0),
+                    changed_since: Some(first.frame.generation),
+                    ..ScreenshotOptions::default()
+                })
+                .await
+                .unwrap(),
+            Capture::Unchanged { generation } if generation == changed.frame.generation
+        ));
+    }
+
+    #[tokio::test]
+    async fn history_and_loop_warning() {
+        let (manager, _, frame) = manager(true);
+        let session = manager.connect(endpoint()).await.unwrap();
+        let history = session.history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].action, "connect");
+        assert_eq!(history[0].summary, "127.0.0.1:5900");
+
+        // The same click three times while the screen never changes: a warning.
+        let click: Command = serde_json::from_str(r#"{"type":"click","x":1,"y":1}"#).unwrap();
+        let options = InputOptions {
+            wait_settle_ms: Some(20),
+            ..InputOptions::default()
+        };
+        let first = session
+            .input_traced(std::slice::from_ref(&click), &options)
+            .await
+            .unwrap();
+        assert!(first.warning.is_none());
+        assert!(first.changed_ratio.is_none());
+        session
+            .input_traced(std::slice::from_ref(&click), &options)
+            .await
+            .unwrap();
+        let third = session
+            .input_traced(std::slice::from_ref(&click), &options)
+            .await
+            .unwrap();
+        assert!(
+            third
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("3 identical attempts")),
+            "{third:?}"
+        );
+
+        // A different command, with the screen changing while it settles, clears the streak.
+        let later = frame.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            publish(&later, |_, _| [90, 90, 90, 255]);
+        });
+        let move_cmd: Command = serde_json::from_str(r#"{"type":"move","x":0,"y":0}"#).unwrap();
+        let changed = session.input_traced(&[move_cmd], &options).await.unwrap();
+        assert!(changed.warning.is_none());
+        assert_eq!(changed.changed_ratio, Some(1.0));
+
+        let history = session.history();
+        let actions: Vec<&str> = history.iter().map(|step| step.action.as_str()).collect();
+        assert_eq!(actions, ["connect", "input", "input", "input", "input"]);
+        assert_eq!(history[1].changed_ratio, None);
+        assert_eq!(history[4].changed_ratio, Some(1.0));
+        assert!(history[1].warning.is_none());
+    }
+
+    #[tokio::test]
+    async fn recording_writes_before_and_after_frames() {
+        let (manager, _, frame) = manager(true);
+        let dir = tempfile::tempdir().unwrap();
+        let session = manager.connect(endpoint()).await.unwrap();
+        assert!(session.recording_dir().is_none());
+        let (recording, was_running) = session
+            .start_recording(Some(dir.path().join("qa")))
+            .unwrap();
+        assert!(!was_running);
+        publish(&frame, |_, _| [1, 2, 3, 255]);
+        let click: Command = serde_json::from_str(r#"{"type":"click","x":1,"y":1}"#).unwrap();
+        session
+            .input(
+                &[click],
+                &InputOptions {
+                    wait_settle_ms: Some(10),
+                    ..InputOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        publish(&frame, |_, _| [4, 5, 6, 255]);
+        image(&session, &ScreenshotOptions::default()).await;
+        assert_eq!(session.stop_recording(), Some(recording.clone()));
+        assert!(session.recording_dir().is_none());
+        let mut names: Vec<String> = std::fs::read_dir(&recording)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "0001-input.json",
+                "0002-before.png",
+                "0003-after.png",
+                "0004-screenshot.png"
+            ]
+        );
+        let before =
+            ::image::load_from_memory(&std::fs::read(recording.join("0002-before.png")).unwrap())
+                .unwrap()
+                .to_rgba8();
+        assert_eq!(before.get_pixel(0, 0).0, [1, 2, 3, 255]);
+        let after =
+            ::image::load_from_memory(&std::fs::read(recording.join("0003-after.png")).unwrap())
+                .unwrap()
+                .to_rgba8();
+        // The after frame is the screen right after the input, not the later screenshot.
+        assert_eq!(after.get_pixel(0, 0).0, [1, 2, 3, 255]);
+        let shot = ::image::load_from_memory(
+            &std::fs::read(recording.join("0004-screenshot.png")).unwrap(),
+        )
+        .unwrap()
+        .to_rgba8();
+        assert_eq!(shot.get_pixel(0, 0).0, [4, 5, 6, 255]);
+        let commands: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(recording.join("0001-input.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(commands[0]["type"], "click");
     }
 }

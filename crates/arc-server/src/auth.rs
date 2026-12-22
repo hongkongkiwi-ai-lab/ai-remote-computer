@@ -24,14 +24,30 @@ pub struct Tokens {
     tokens: BTreeMap<String, String>,
 }
 
+/// Shortest accepted bearer token.
+pub const MIN_TOKEN_LEN: usize = 16;
+
 impl Tokens {
-    pub fn from_entries(entries: &[TokenEntry]) -> Self {
-        Self {
+    /// Builds the table from configuration entries; every token must be at
+    /// least `MIN_TOKEN_LEN` characters long, wherever it comes from.
+    pub fn from_entries(entries: &[TokenEntry]) -> Result<Self, String> {
+        for entry in entries {
+            if entry.agent.trim().is_empty() {
+                return Err("[[tokens]]: agent must not be empty".to_string());
+            }
+            if entry.token.len() < MIN_TOKEN_LEN {
+                return Err(format!(
+                    "[[tokens]]: token for {:?} is too short; use at least {MIN_TOKEN_LEN} characters",
+                    entry.agent
+                ));
+            }
+        }
+        Ok(Self {
             tokens: entries
                 .iter()
                 .map(|entry| (entry.token.clone(), entry.agent.clone()))
                 .collect(),
-        }
+        })
     }
 
     /// Parses `agent=token` pairs given on the command line.
@@ -39,19 +55,21 @@ impl Tokens {
         let entries: Vec<TokenEntry> = pairs
             .iter()
             .map(|pair| match pair.split_once('=') {
-                Some((agent, token)) if !agent.trim().is_empty() && token.len() >= 16 => {
-                    Ok(TokenEntry {
-                        agent: agent.trim().to_string(),
-                        token: token.to_string(),
-                    })
+                // The value may be a secret, so no message repeats it.
+                Some((agent, _token)) if agent.trim().is_empty() => {
+                    Err("a token has no agent name before `=`".to_string())
                 }
-                Some((agent, _token)) => Err(format!(
-                    "token for {agent:?} is too short; use at least 16 characters"
+                Some((agent, token)) if token.len() < MIN_TOKEN_LEN => Err(format!(
+                    "token for {agent:?} is too short; use at least {MIN_TOKEN_LEN} characters"
                 )),
-                None => Err(format!("token {pair:?} must be written as agent=secret")),
+                Some((agent, token)) => Ok(TokenEntry {
+                    agent: agent.trim().to_string(),
+                    token: token.to_string(),
+                }),
+                None => Err("a token is not written as agent=secret".to_string()),
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self::from_entries(&entries))
+        Self::from_entries(&entries)
     }
 
     /// Adds the entries of `other`, which win on conflicts.

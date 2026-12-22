@@ -9,7 +9,7 @@
 mod key;
 mod store;
 
-pub use key::{KeySource, MasterKey};
+pub use key::{KEYCHAIN_KEYWORD, KeyBackend, KeySource, MasterKey};
 pub use store::{Device, DeviceStore, DeviceSummary, StoreError};
 
 use std::path::PathBuf;

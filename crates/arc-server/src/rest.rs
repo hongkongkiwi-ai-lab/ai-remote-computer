@@ -1,56 +1,85 @@
 //! REST API and the Streamable HTTP MCP endpoints, both behind bearer tokens.
 //!
+//! Every `/api` route mirrors one MCP tool for an agent. Approval, policy and
+//! audit logging apply exactly as for MCP.
+//!
 //! ```text
 //! GET    /healthz
 //! GET    /api/devices
-//! POST   /api/sessions                      {"device": "name"} | {"endpoint": {...}}
+//! POST   /api/sessions                       {"device": "name"} | {"endpoint": {...}}
 //! GET    /api/sessions
-//! GET    /api/sessions/{id}                 DELETE  |  POST /reconnect
-//! GET    /api/sessions/{id}/screenshot      ?max_width=1280&format=jpeg&crop=x,y,w,h&grid=cols,rows
-//! POST   /api/sessions/{id}/input           {"commands": [...], "coord_space": "frame"}
-//! GET|PUT /api/sessions/{id}/clipboard      PUT {"text": "..."}
+//! GET    /api/sessions/{id}                  DELETE  |  POST /reconnect
+//! GET    /api/sessions/{id}/screenshot[.png|.jpg]   ?max_width=1280&format=jpeg&crop=x,y,w,h&grid=cols,rows&display=0&changed_since=12&find=Save
+//! POST   /api/sessions/{id}/input            {"commands": [...], "coord_space": "frame", "wait_settle_ms": 250}
+//! GET|PUT /api/sessions/{id}/clipboard       PUT {"text": "..."}
 //! GET    /api/sessions/{id}/displays
-//! ANY    /mcp/{agent}                       MCP Streamable HTTP, token must belong to {agent}
+//! GET    /api/sessions/{id}/wait_for_change  ?timeout_s=10&min_change_ratio=0.01
+//! POST   /api/sessions/{id}/find_text        {"query": "Save", "exact": true}
+//! POST   /api/sessions/{id}/click_text       {"query": "Save", "nth": 0}
+//! POST   /api/sessions/{id}/wait_for_text    {"query": "Done", "timeout_s": 20}
+//! GET    /api/sessions/{id}/history
+//! POST   /api/sessions/{id}/recording        DELETE stops it
+//! POST   /api/sessions/{id}/terminal         {"command": "uptime"}          (device with `ssh`)
+//! POST   /api/sessions/{id}/files            {"direction": "download", "remote": "/etc/hosts", "local": "hosts"}
+//! ANY    /mcp/{agent}                        MCP Streamable HTTP, token must belong to {agent}
 //! ```
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use arc_core::backend::{ClipboardOp, Endpoint};
+use arc_core::Endpoint;
 use arc_core::coords::Rect;
-use arc_core::input::{Command, CoordSpace, InputOptions};
-use arc_core::{Capture, GridSpec, ImageFormat, ScreenshotOptions, SessionHandle, SessionSummary};
+use arc_core::input::{Command, CoordSpace, InputOptions, PointerButton};
+use arc_core::{Capture, GridSpec, ImageFormat, ScreenshotOptions, SessionSummary};
 use arc_policy::Capability;
+use arc_ssh::Direction;
 use arc_store::DeviceSummary;
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
-use axum::http::{StatusCode, Uri, header};
+use axum::http::{Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json as AxumJson, Router};
+use base64::Engine;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::app::{Agent, App};
+use crate::app::{Agent, App, ChangeReport, TextMatch, TextMatches, frame_with_marks};
 use crate::auth::Tokens;
-use crate::mcp::ArcMcp;
+use crate::mcp::{
+    ArcMcp, ClickTextReport, InputReport, TerminalReport, TransferDirection, TransferReport,
+};
 
 const MAX_BODY: usize = 1 << 20;
 /// Agent used for unauthenticated requests when no tokens are configured.
 const ANONYMOUS_AGENT: &str = "anonymous";
+/// Default requests per agent per minute; `0` disables the limit.
+pub const DEFAULT_RATE_LIMIT: u32 = 600;
+/// One minute of request history per agent.
+const RATE_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 struct HttpState {
     app: Arc<App>,
+    /// Requests per agent per minute; `0` disables the limit.
+    rate_limit: u32,
+    /// First request of the current window and how many were counted.
+    windows: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
 }
 
-/// Builds the HTTP router. Every route except `/healthz` requires a bearer token.
-pub fn router(app: Arc<App>, tokens: Arc<Tokens>) -> Router {
-    let state = HttpState { app: app.clone() };
+/// Builds the HTTP router. Every route except `/healthz` requires a bearer token
+/// unless none are configured (loopback only, agent `anonymous`).
+pub fn router(app: Arc<App>, tokens: Arc<Tokens>, rate_limit_per_minute: u32) -> Router {
+    let state = HttpState {
+        app: app.clone(),
+        rate_limit: rate_limit_per_minute,
+        windows: Arc::new(Mutex::new(HashMap::new())),
+    };
     let auth = tokens.clone();
     let mut router = Router::new()
         .route("/healthz", get(health))
@@ -70,21 +99,94 @@ pub fn router(app: Arc<App>, tokens: Arc<Tokens>) -> Router {
             get(get_clipboard).put(set_clipboard),
         )
         .route("/api/sessions/{id}/displays", get(displays))
+        .route("/api/sessions/{id}/wait_for_change", get(wait_for_change))
         .route("/api/sessions/{id}/reconnect", post(reconnect))
+        .route("/api/sessions/{id}/find_text", post(find_text))
+        .route("/api/sessions/{id}/click_text", post(click_text))
+        .route("/api/sessions/{id}/wait_for_text", post(wait_for_text))
+        .route("/api/sessions/{id}/history", get(history))
+        .route(
+            "/api/sessions/{id}/recording",
+            post(recording_start).delete(recording_stop),
+        )
+        .route("/api/sessions/{id}/terminal", post(terminal))
+        .route("/api/sessions/{id}/files", post(file_transfer))
         .layer(DefaultBodyLimit::max(MAX_BODY));
     for agent in auth.agents() {
         let path = format!("/mcp/{agent}");
         let (app, agent) = (app.clone(), agent.clone());
         let service = StreamableHttpService::new(
-            move || Ok(ArcMcp::new(app.clone(), Agent::new(agent.clone()))),
+            move || Ok(ArcMcp::for_http(app.clone(), Agent::new(agent.clone()))),
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default(),
         );
         router = router.route_service(&path, service);
     }
+    let gate_state = state.clone();
     router
+        .layer(axum::middleware::from_fn_with_state(gate_state, gate))
         .layer(axum::middleware::from_fn_with_state(auth, require_token))
         .with_state(state)
+}
+
+/// Per-agent rate limit and audit trail around every `/api` request.
+async fn gate(State(state): State<HttpState>, request: Request, next: Next) -> Response {
+    let Some(agent) = request.extensions().get::<Agent>().cloned() else {
+        return next.run(request).await;
+    };
+    let path = request.uri().path().to_string();
+    // Every REST request counts, and so does every MCP message (a POST).
+    let counted = path.starts_with("/api/")
+        || (path.starts_with("/mcp/") && request.method() == Method::POST);
+    if counted && let Some(retry_after) = over_limit(&state, &agent.name) {
+        return ApiError::rate_limited(retry_after);
+    }
+    let action = format!("{} {}", request.method(), path);
+    let target = path
+        .rsplit('/')
+        .next_back()
+        .unwrap_or(&path)
+        .chars()
+        .take(40)
+        .collect::<String>();
+    let started = Instant::now();
+    let response = next.run(request).await;
+    if path.starts_with("/api/") {
+        let status = response.status();
+        let error = (!status.is_success())
+            .then(|| status.canonical_reason().unwrap_or("error").to_string());
+        state
+            .app
+            .audit("rest", &agent, &action, &target, error.as_deref(), started)
+            .await;
+    }
+    response
+}
+
+/// Counts the request and returns the seconds until the window resets when the
+/// agent is over its limit.
+fn over_limit(state: &HttpState, agent: &str) -> Option<u64> {
+    if state.rate_limit == 0 {
+        return None;
+    }
+    let mut windows = state
+        .windows
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (started, count) = windows
+        .entry(agent.to_string())
+        .or_insert((Instant::now(), 0));
+    if started.elapsed() >= RATE_WINDOW {
+        *started = Instant::now();
+        *count = 0;
+    }
+    *count += 1;
+    (*count > state.rate_limit).then(|| {
+        RATE_WINDOW
+            .saturating_sub(started.elapsed())
+            .as_secs()
+            .max(1)
+    })
 }
 
 async fn require_token(
@@ -135,6 +237,7 @@ impl IntoResponse for ApiError {
             E::NotConnected(_) | E::TooManySessions(_) => StatusCode::CONFLICT,
             E::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             E::AuthFailed(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            E::Unsupported(..) => StatusCode::NOT_IMPLEMENTED,
             _ => StatusCode::BAD_GATEWAY,
         };
         ApiError::body(status, &self.0.to_string())
@@ -158,9 +261,18 @@ impl ApiError {
     fn forbidden(message: &str) -> Response {
         Self::body(StatusCode::FORBIDDEN, message)
     }
+
+    fn rate_limited(retry_after: u64) -> Response {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, retry_after.to_string())],
+            AxumJson(json!({ "error": "rate limit exceeded, retry later", "retry_after_s": retry_after })),
+        )
+            .into_response()
+    }
 }
 
-async fn health() -> AxumJson<serde_json::Value> {
+async fn health() -> AxumJson<Value> {
     AxumJson(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
 }
 
@@ -206,10 +318,9 @@ async fn session_status(
     State(state): State<HttpState>,
     Path(id): Path<String>,
 ) -> Result<AxumJson<SessionSummary>, ApiError> {
-    let handle = state.app.session(&agent, &id)?;
-    state
+    let handle = state
         .app
-        .check(&agent, Some(&handle.endpoint.host), Capability::Screenshot)?;
+        .check_session(&agent, &id, Capability::Screenshot)?;
     Ok(AxumJson(handle.summary()))
 }
 
@@ -219,8 +330,7 @@ async fn close_session(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     state.app.session(&agent, &id)?;
-    state.app.check(&agent, None, Capability::Manage)?;
-    state.app.sessions.close(&id).await?;
+    state.app.close(&agent, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -229,12 +339,7 @@ async fn reconnect(
     State(state): State<HttpState>,
     Path(id): Path<String>,
 ) -> Result<AxumJson<SessionSummary>, ApiError> {
-    let handle = state.app.session(&agent, &id)?;
-    state
-        .app
-        .check(&agent, Some(&handle.endpoint.host), Capability::Connect)?;
-    let handle = state.app.sessions.reconnect(&id).await?;
-    Ok(AxumJson(handle.summary()))
+    Ok(AxumJson(state.app.reconnect(&agent, &id).await?))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -247,29 +352,81 @@ pub struct ScreenshotQuery {
     /// `columns,rows`: draw a reference grid over the image.
     pub grid: Option<String>,
     pub if_changed_since: Option<u64>,
+    /// Only this display id (see `displays`).
+    pub display: Option<u32>,
+    /// Crop to the pixels that changed since this frame generation.
+    pub changed_since: Option<u64>,
+    /// Draw a numbered marker on every occurrence of this text (needs OCR);
+    /// the markers come back in the `x-arc-markers` header.
+    pub find: Option<String>,
+    /// Match `find` as a whole word or phrase instead of a substring.
+    pub exact: Option<bool>,
 }
 
-async fn screenshot(
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct WaitQuery {
+    /// Seconds to wait (default 10, at most 300).
+    pub timeout_s: Option<f64>,
+    /// Fraction of pixels that must change; 0 means any change.
+    pub min_change_ratio: Option<f64>,
+}
+
+/// The OCR matches of a screenshot as one header value: base64 of a JSON array
+/// with `mark`, `text`, `confidence`, `x`, `y` and `rect` for each, so that text
+/// in any script can travel in a header.
+fn markers_header(matches: &[TextMatch]) -> Result<axum::http::HeaderValue, ApiError> {
+    let marks: Vec<Value> = matches
+        .iter()
+        .enumerate()
+        .map(|(index, found)| {
+            json!({
+                "mark": index + 1,
+                "text": found.text,
+                "confidence": found.confidence,
+                "x": found.x,
+                "y": found.y,
+                "rect": {"x": found.rect.x, "y": found.rect.y, "width": found.rect.width, "height": found.rect.height},
+            })
+        })
+        .collect();
+    let json = serde_json::to_string(&marks)
+        .map_err(|error| arc_core::Error::Backend(format!("cannot encode OCR markers: {error}")))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(json);
+    Ok(axum::http::HeaderValue::from_str(&encoded)
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("W10")))
+}
+
+async fn wait_for_change(
     Extension(agent): Extension<Agent>,
     State(state): State<HttpState>,
-    uri: Uri,
     Path(id): Path<String>,
-    Query(query): Query<ScreenshotQuery>,
-) -> Result<Response, ApiError> {
-    let handle = state.app.session(&agent, &id)?;
-    state
+    Query(query): Query<WaitQuery>,
+) -> Result<AxumJson<ChangeReport>, ApiError> {
+    let timeout = Duration::from_secs_f64(query.timeout_s.unwrap_or(10.0).clamp(0.0, 300.0));
+    let report = state
         .app
-        .check(&agent, Some(&handle.endpoint.host), Capability::Screenshot)?;
-    let crop = match &query.crop {
-        Some(text) => {
-            let [x, y, width, height] = arc_core::coords::parse_numbers::<4>(text, "crop")?;
-            Some(Rect::new(x, y, width, height)?)
-        }
-        None => None,
+        .wait_for_change(&agent, &id, timeout, query.min_change_ratio)
+        .await?;
+    Ok(AxumJson(report))
+}
+
+fn parse_pair(text: &str, what: &str) -> Result<[u32; 2], arc_core::Error> {
+    arc_core::coords::parse_numbers::<2>(text, what)
+}
+
+fn parse_quad(text: &str, what: &str) -> Result<[u32; 4], arc_core::Error> {
+    arc_core::coords::parse_numbers::<4>(text, what)
+}
+
+fn options_from_query(query: &ScreenshotQuery, uri: &Uri) -> Result<ScreenshotOptions, ApiError> {
+    let [x, y, width, height] = match &query.crop {
+        Some(text) => parse_quad(text, "crop")?,
+        None => [0, 0, u32::MAX, u32::MAX],
     };
+    let crop = Rect::new(x, y, width, height)?;
     let grid = match &query.grid {
         Some(text) => {
-            let [cols, rows] = arc_core::coords::parse_numbers::<2>(text, "grid")?;
+            let [cols, rows] = parse_pair(text, "grid")?;
             Some(GridSpec { cols, rows })
         }
         None => None,
@@ -294,24 +451,77 @@ async fn screenshot(
             );
         }
     };
-    let options = ScreenshotOptions {
+    Ok(ScreenshotOptions {
         max_width: query.max_width,
         format,
         jpeg_quality: query.jpeg_quality.unwrap_or(80),
-        crop,
+        crop: (x != 0 || y != 0 || width != u32::MAX || height != u32::MAX).then_some(crop),
         grid,
         if_changed_since: query.if_changed_since,
         refresh: true,
+        display: query.display,
+        changed_since: query.changed_since,
+    })
+}
+
+async fn screenshot(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    uri: Uri,
+    Path(id): Path<String>,
+    Query(query): Query<ScreenshotQuery>,
+) -> Result<Response, ApiError> {
+    let handle = state
+        .app
+        .check_session(&agent, &id, Capability::Screenshot)?;
+    let options = options_from_query(&query, &uri)?;
+    // Text markers are found on the full frame before anything is cropped.
+    let found = match &query.find {
+        Some(text) => Some(
+            state
+                .app
+                .find_text(&agent, &id, text, query.exact.unwrap_or(false))
+                .await?,
+        ),
+        None => None,
     };
-    match handle.screenshot(&options).await? {
+    let capture = match &found {
+        Some(found) => {
+            let marked = frame_with_marks(&found.frame, &found.matches.matches)?;
+            handle.render_frame(marked, &options).await?
+        }
+        None => handle.screenshot(&options).await?,
+    };
+    match capture {
         Capture::Unchanged { .. } => Ok(StatusCode::NOT_MODIFIED.into_response()),
         Capture::Image(image) => {
-            Ok(([(header::CONTENT_TYPE, image.mime)], image.data).into_response())
+            let mut response = ([(header::CONTENT_TYPE, image.mime)], image.data).into_response();
+            if let Some(found) = found
+                && let Ok(value) = markers_header(&found.matches.matches)
+            {
+                response.headers_mut().insert("x-arc-markers", value);
+            }
+            if let Some(changed) = &image.changed {
+                let headers = response.headers_mut();
+                headers.insert(
+                    "x-arc-changed-bounds",
+                    format!(
+                        "{},{},{},{}",
+                        changed.bounds.x,
+                        changed.bounds.y,
+                        changed.bounds.width,
+                        changed.bounds.height
+                    )
+                    .parse()
+                    .unwrap_or(axum::http::HeaderValue::from_static("0,0,0,0")),
+                );
+            }
+            Ok(response)
         }
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct InputBody {
     pub commands: Vec<Command>,
     #[serde(default)]
@@ -320,35 +530,76 @@ pub struct InputBody {
     pub wait_settle_ms: Option<u64>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct InputResult {
-    pub generation: u64,
-}
-
 async fn input(
     Extension(agent): Extension<Agent>,
     State(state): State<HttpState>,
     Path(id): Path<String>,
     AxumJson(body): AxumJson<InputBody>,
-) -> Result<AxumJson<InputResult>, ApiError> {
-    let handle = state.app.session(&agent, &id)?;
+) -> Result<AxumJson<InputReport>, ApiError> {
+    let handle = state.app.check_session(&agent, &id, Capability::Input)?;
+    let arguments = serde_json::to_value(&body).unwrap_or_default();
     state
         .app
-        .check(&agent, Some(&handle.endpoint.host), Capability::Input)?;
+        .approve(
+            &agent,
+            &state.app.target(&id),
+            Capability::Input,
+            &summarize(&body.commands),
+            "POST /input",
+            &arguments,
+        )
+        .await?;
     let options = InputOptions {
         coord_space: body.coord_space,
         wait_settle_ms: Some(body.wait_settle_ms.unwrap_or(250).min(5_000)),
     };
-    let generation = handle.input(&body.commands, &options).await?;
-    Ok(AxumJson(InputResult { generation }))
+    let outcome = handle.input_traced(&body.commands, &options).await?;
+    Ok(AxumJson(InputReport {
+        generation: outcome.generation,
+        commands: body.commands.len(),
+        changed_ratio: outcome.changed_ratio,
+        warning: outcome.warning,
+    }))
+}
+
+/// One line describing what a batch of commands would do, for approvals.
+fn summarize(commands: &[Command]) -> String {
+    commands
+        .iter()
+        .map(|command| match command {
+            Command::Click {
+                x,
+                y,
+                button,
+                count,
+            } => format!(
+                "{} click{} x{}",
+                button.map_or_else(|| "left".to_string(), |b| format!("{b:?}").to_lowercase()),
+                match (x, y) {
+                    (Some(x), Some(y)) => format!(" at ({x},{y})"),
+                    _ => String::new(),
+                },
+                count.unwrap_or(1)
+            ),
+            Command::Type { text } => {
+                format!("type {:?}", text.chars().take(80).collect::<String>())
+            }
+            Command::Hotkey { keys } => {
+                let keys: Vec<String> = keys.iter().map(ToString::to_string).collect();
+                format!("hotkey {}", keys.join("+"))
+            }
+            other => format!("{other:?}").chars().take(80).collect(),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 async fn get_clipboard(
     Extension(agent): Extension<Agent>,
     State(state): State<HttpState>,
     Path(id): Path<String>,
-) -> Result<AxumJson<serde_json::Value>, ApiError> {
-    let text = clipboard(&state, &agent, &id, ClipboardOp::Get).await?;
+) -> Result<AxumJson<Value>, ApiError> {
+    let text = clipboard(&state, &agent, &id, arc_core::backend::ClipboardOp::Get).await?;
     Ok(AxumJson(json!({ "text": text })))
 }
 
@@ -363,7 +614,30 @@ async fn set_clipboard(
     Path(id): Path<String>,
     AxumJson(body): AxumJson<ClipboardBody>,
 ) -> Result<StatusCode, ApiError> {
-    clipboard(&state, &agent, &id, ClipboardOp::Set { text: body.text }).await?;
+    state
+        .app
+        .check_session(&agent, &id, Capability::Clipboard)?;
+    state
+        .app
+        .approve(
+            &agent,
+            &state.app.target(&id),
+            Capability::Clipboard,
+            &format!(
+                "set the clipboard to {:?}",
+                body.text.chars().take(80).collect::<String>()
+            ),
+            "PUT /clipboard",
+            &json!({ "action": "set", "text": body.text }),
+        )
+        .await?;
+    clipboard(
+        &state,
+        &agent,
+        &id,
+        arc_core::backend::ClipboardOp::Set { text: body.text },
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -371,12 +645,9 @@ async fn clipboard(
     state: &HttpState,
     agent: &Agent,
     id: &str,
-    op: ClipboardOp,
+    op: arc_core::backend::ClipboardOp,
 ) -> Result<Option<String>, ApiError> {
-    let handle: Arc<SessionHandle> = state.app.session(agent, id)?;
-    state
-        .app
-        .check(agent, Some(&handle.endpoint.host), Capability::Clipboard)?;
+    let handle = state.app.check_session(agent, id, Capability::Clipboard)?;
     Ok(handle.clipboard(op).await?)
 }
 
@@ -385,18 +656,276 @@ async fn displays(
     State(state): State<HttpState>,
     Path(id): Path<String>,
 ) -> Result<AxumJson<Vec<arc_core::backend::DisplayInfo>>, ApiError> {
-    let handle = state.app.session(&agent, &id)?;
-    state
-        .app
-        .check(&agent, Some(&handle.endpoint.host), Capability::Displays)?;
+    let handle = state.app.check_session(&agent, &id, Capability::Displays)?;
     Ok(AxumJson(handle.displays().await?))
 }
 
-#[allow(dead_code)]
-fn assert_send<T: Send>(_: &T) {}
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct QueryBody {
+    /// Text to look for, case-insensitive.
+    pub query: String,
+    /// Match a whole word or phrase instead of a substring.
+    #[serde(default)]
+    pub exact: Option<bool>,
+}
 
-#[allow(dead_code)]
-const MAX_SETTLE: Duration = Duration::from_secs(5);
+async fn find_text(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    AxumJson(body): AxumJson<QueryBody>,
+) -> Result<AxumJson<TextMatches>, ApiError> {
+    let found = state
+        .app
+        .find_text(&agent, &id, &body.query, body.exact.unwrap_or(false))
+        .await?;
+    Ok(AxumJson(found.matches))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ClickTextBody {
+    pub query: String,
+    #[serde(default)]
+    pub exact: Option<bool>,
+    /// Which occurrence when there are several, counting from 0.
+    #[serde(default)]
+    pub nth: Option<usize>,
+    #[serde(default)]
+    pub button: Option<PointerButton>,
+    /// 1 (default), 2 or 3 clicks.
+    #[serde(default)]
+    pub count: Option<u8>,
+    #[serde(default)]
+    pub wait_settle_ms: Option<u64>,
+}
+
+async fn click_text(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    AxumJson(body): AxumJson<ClickTextBody>,
+) -> Result<AxumJson<ClickTextReport>, ApiError> {
+    let handle = state.app.check_session(&agent, &id, Capability::Input)?;
+    let found = state
+        .app
+        .find_text(&agent, &id, &body.query, body.exact.unwrap_or(false))
+        .await?;
+    let nth = body.nth.unwrap_or(0);
+    let target: TextMatch = found.matches.matches.get(nth).cloned().ok_or_else(|| {
+        arc_core::Error::InvalidArgument(format!(
+            "match {nth} of {:?} not found; {} occurrence(s) on screen",
+            body.query,
+            found.matches.matches.len()
+        ))
+    })?;
+    state
+        .app
+        .approve(
+            &agent,
+            &state.app.target(&id),
+            Capability::Input,
+            &format!("click \"{}\" at ({},{})", target.text, target.x, target.y),
+            "POST /click_text",
+            &json!({ "query": body.query, "nth": nth }),
+        )
+        .await?;
+    let options = InputOptions {
+        coord_space: CoordSpace::Frame,
+        wait_settle_ms: Some(body.wait_settle_ms.unwrap_or(500).min(5_000)),
+    };
+    let outcome = handle
+        .input_traced(
+            &[Command::Click {
+                x: Some(target.x),
+                y: Some(target.y),
+                button: body.button,
+                count: body.count.map(|count| count.clamp(1, 3)),
+            }],
+            &options,
+        )
+        .await?;
+    Ok(AxumJson(ClickTextReport {
+        clicked: target,
+        generation: outcome.generation,
+        changed_ratio: outcome.changed_ratio,
+        warning: outcome.warning,
+    }))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WaitForTextBody {
+    pub query: String,
+    #[serde(default)]
+    pub exact: Option<bool>,
+    /// Seconds to wait (default 20, at most 300).
+    #[serde(default)]
+    pub timeout_s: Option<f64>,
+}
+
+async fn wait_for_text(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    AxumJson(body): AxumJson<WaitForTextBody>,
+) -> Result<AxumJson<Value>, ApiError> {
+    let timeout = Duration::from_secs_f64(body.timeout_s.unwrap_or(20.0).clamp(0.0, 300.0));
+    let found = state
+        .app
+        .wait_for_text(
+            &agent,
+            &id,
+            &body.query,
+            body.exact.unwrap_or(false),
+            timeout,
+        )
+        .await?;
+    Ok(AxumJson(match found {
+        Some(found) => json!({
+            "found": true,
+            "generation": found.matches.generation,
+            "matches": found.matches.matches,
+        }),
+        None => json!({ "found": false, "matches": [] }),
+    }))
+}
+
+async fn history(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+) -> Result<AxumJson<Vec<arc_core::StepRecord>>, ApiError> {
+    Ok(AxumJson(state.app.history(&agent, &id)?))
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct RecordingBody {
+    /// Subdirectory of the recordings directory for the files (default: a new one there).
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
+async fn recording_start(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    body: Option<AxumJson<RecordingBody>>,
+) -> Result<AxumJson<Value>, ApiError> {
+    let dir = body
+        .and_then(|body| body.0.dir)
+        .map(std::path::PathBuf::from);
+    let (dir, was_running) = state.app.start_recording(&agent, &id, dir)?;
+    Ok(AxumJson(
+        json!({ "dir": dir.display().to_string(), "started": !was_running }),
+    ))
+}
+
+async fn recording_stop(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+) -> Result<AxumJson<Value>, ApiError> {
+    let dir = state.app.stop_recording(&agent, &id)?;
+    Ok(AxumJson(
+        json!({ "dir": dir.map(|dir| dir.display().to_string()) }),
+    ))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TerminalBody {
+    /// The command line to run on the device, through its login shell.
+    pub command: String,
+    /// Seconds before the command is killed (default 30, at most 120).
+    #[serde(default)]
+    pub timeout_s: Option<f64>,
+    /// Bytes kept from each of stdout and stderr (default 16384).
+    #[serde(default)]
+    pub max_output_bytes: Option<usize>,
+}
+
+async fn terminal(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    AxumJson(body): AxumJson<TerminalBody>,
+) -> Result<AxumJson<TerminalReport>, ApiError> {
+    state.app.check_session(&agent, &id, Capability::Terminal)?;
+    state
+        .app
+        .approve(
+            &agent,
+            &state.app.target(&id),
+            Capability::Terminal,
+            &format!("run `{}`", body.command),
+            "POST /terminal",
+            &json!({ "command": body.command }),
+        )
+        .await?;
+    let output = state
+        .app
+        .terminal(
+            &agent,
+            &id,
+            &body.command,
+            Duration::from_secs_f64(body.timeout_s.unwrap_or(30.0).clamp(1.0, 120.0)),
+            body.max_output_bytes.unwrap_or(16 * 1024).min(1 << 20),
+        )
+        .await?;
+    Ok(AxumJson(TerminalReport {
+        command: output.command,
+        exit_code: output.exit_code,
+        stdout: output.stdout,
+        stderr: output.stderr,
+        truncated: output.truncated,
+        timed_out: output.timed_out,
+        duration_ms: output.duration_ms,
+    }))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TransferBody {
+    /// `upload` copies from the gateway to the device, `download` the other way.
+    pub direction: TransferDirection,
+    /// File inside the gateway's transfer directory.
+    pub local: String,
+    /// Path on the device.
+    pub remote: String,
+}
+
+async fn file_transfer(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    AxumJson(body): AxumJson<TransferBody>,
+) -> Result<AxumJson<TransferReport>, ApiError> {
+    state
+        .app
+        .check_session(&agent, &id, Capability::FileTransfer)?;
+    let direction = match body.direction {
+        TransferDirection::Upload => Direction::Upload,
+        TransferDirection::Download => Direction::Download,
+    };
+    state
+        .app
+        .approve(
+            &agent,
+            &state.app.target(&id),
+            Capability::FileTransfer,
+            &format!("{:?} {} {:?}", body.direction, body.local, body.remote),
+            "POST /files",
+            &json!({ "direction": body.direction, "local": body.local, "remote": body.remote }),
+        )
+        .await?;
+    let transfer = state
+        .app
+        .file_transfer(&agent, &id, direction, &body.local, &body.remote)
+        .await?;
+    Ok(AxumJson(TransferReport {
+        direction: body.direction,
+        local: transfer.local.display().to_string(),
+        remote: transfer.remote,
+        bytes: transfer.bytes,
+    }))
+}
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::err_expect)]
@@ -472,6 +1001,10 @@ mod tests {
     }
 
     async fn app() -> Arc<App> {
+        app_with(arc_policy::Policy::default()).await
+    }
+
+    async fn app_with(policy: arc_policy::Policy) -> Arc<App> {
         let mut registry = BackendRegistry::new();
         registry.register(Arc::new(Factory), &[]);
         let dir = tempfile::tempdir().unwrap();
@@ -480,11 +1013,14 @@ mod tests {
             &arc_store::MasterKey::random().unwrap(),
         )
         .unwrap();
-        Arc::new(App::new(
-            Arc::new(arc_core::SessionManager::new(Arc::new(registry))),
-            Arc::new(devices),
-            Arc::new(arc_policy::Policy::default()),
-        ))
+        Arc::new(
+            App::new(
+                Arc::new(arc_core::SessionManager::new(Arc::new(registry))),
+                Arc::new(devices),
+                Arc::new(policy),
+            )
+            .with_recordings_dir(dir.path().join("recordings")),
+        )
     }
 
     fn tokens() -> Arc<Tokens> {
@@ -523,7 +1059,7 @@ mod tests {
 
     #[tokio::test]
     async fn rest_requires_a_token_and_serves_the_session_flow() {
-        let router = router(app().await, tokens());
+        let router = router(app().await, tokens(), DEFAULT_RATE_LIMIT);
         assert_eq!(
             call(&router, "GET", "/healthz", None, None).await.0,
             StatusCode::OK
@@ -665,7 +1201,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_endpoint_checks_the_agent_on_the_path() {
-        let mut router = router(app().await, tokens());
+        let mut router = router(app().await, tokens(), DEFAULT_RATE_LIMIT);
         let request = axum::http::Request::builder()
             .method("POST")
             .uri("/mcp/someone-else")
@@ -674,5 +1210,238 @@ mod tests {
             .unwrap();
         let response = router.call(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn rest_serves_history_recording_rich_input_and_rate_limits() {
+        let router = router(app().await, tokens(), 60);
+        let token = "0123456789abcdef";
+        let created = call(
+            &router,
+            "POST",
+            "/api/sessions",
+            Some(token),
+            Some(r#"{"endpoint":{"protocol":"vnc","host":"10.0.0.9"}}"#.into()),
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::OK);
+        let id = serde_json::from_slice::<SessionSummary>(&created.1)
+            .unwrap()
+            .id;
+
+        // Input reports the generation and how much of the screen changed.
+        let (status, body) = call(
+            &router,
+            "POST",
+            &format!("/api/sessions/{id}/input"),
+            Some(token),
+            Some(r#"{"commands":[{"type":"click","x":1,"y":1},{"type":"move","x":3,"y":0}],"wait_settle_ms":20}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report["commands"], 2);
+        assert!(report["generation"].is_u64());
+        assert!(report["warning"].is_null());
+
+        let (status, body) = call(
+            &router,
+            "GET",
+            &format!("/api/sessions/{id}/history"),
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let history: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(history[0]["action"], "connect");
+        assert_eq!(history.last().unwrap()["action"], "input");
+
+        // A recording goes into a subdirectory of the recordings directory, nowhere else.
+        let (status, _) = call(
+            &router,
+            "POST",
+            &format!("/api/sessions/{id}/recording"),
+            Some(token),
+            Some(r#"{"dir":"../../etc"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, body) = call(
+            &router,
+            "POST",
+            &format!("/api/sessions/{id}/recording"),
+            Some(token),
+            Some(r#"{"dir":"qa"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["started"],
+            true
+        );
+        let (status, body) = call(
+            &router,
+            "POST",
+            &format!("/api/sessions/{id}/recording"),
+            Some(token),
+            Some(r#"{"dir":"qa"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["started"],
+            false
+        );
+        let (status, body) = call(
+            &router,
+            "DELETE",
+            &format!("/api/sessions/{id}/recording"),
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let dir = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["dir"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(dir.ends_with("qa"), "{dir}");
+
+        // OCR and SSH features name what is missing instead of failing obscurely.
+        let (status, body) = call(
+            &router,
+            "POST",
+            &format!("/api/sessions/{id}/find_text"),
+            Some(token),
+            Some(r#"{"query":"Save"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert!(String::from_utf8_lossy(&body).contains("no OCR engine"));
+        let (status, body) = call(
+            &router,
+            "POST",
+            &format!("/api/sessions/{id}/terminal"),
+            Some(token),
+            Some(r#"{"command":"uptime"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert!(String::from_utf8_lossy(&body).contains("no `ssh` option"));
+        let (status, body) = call(
+            &router,
+            "POST",
+            &format!("/api/sessions/{id}/files"),
+            Some(token),
+            Some(r#"{"direction":"download","remote":"/etc/hosts","local":"hosts"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert!(String::from_utf8_lossy(&body).contains("no `ssh` option"));
+
+        // Waiting reports against the frame from before the wait.
+        let (status, body) = call(
+            &router,
+            "GET",
+            &format!("/api/sessions/{id}/wait_for_change?timeout_s=0.2"),
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report["changed"], false);
+        assert!(report["generation"].is_u64());
+        // Without OCR there is nothing to mark.
+        let (status, _) = call(
+            &router,
+            "GET",
+            &format!("/api/sessions/{id}/screenshot.png?find=Save"),
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+
+        // A bad crop is a client error.
+        let (status, _) = call(
+            &router,
+            "GET",
+            &format!("/api/sessions/{id}/screenshot.png?crop=0,0,400"),
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn rest_rate_limits_each_agent_per_minute() {
+        let router = router(app().await, tokens(), 3);
+        let token = "0123456789abcdef";
+        for _ in 0..3 {
+            assert_eq!(
+                call(&router, "GET", "/api/devices", Some(token), None)
+                    .await
+                    .0,
+                StatusCode::OK
+            );
+        }
+        let (status, _) = call(&router, "GET", "/api/devices", Some(token), None).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        // Health checks are not counted; MCP messages are.
+        let (status, _) = call(
+            &router,
+            "POST",
+            "/mcp/tester",
+            Some(token),
+            Some("{}".into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            call(&router, "GET", "/healthz", None, None).await.0,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn rest_asks_approval_before_replacing_the_clipboard() {
+        let policy = arc_policy::Policy::from_toml("require_approval = [\"clipboard\"]\n").unwrap();
+        let router = router(app_with(policy).await, tokens(), DEFAULT_RATE_LIMIT);
+        let token = "0123456789abcdef";
+        let created = call(
+            &router,
+            "POST",
+            "/api/sessions",
+            Some(token),
+            Some(r#"{"endpoint":{"protocol":"vnc","host":"10.0.0.9"}}"#.into()),
+        )
+        .await;
+        let id = serde_json::from_slice::<SessionSummary>(&created.1)
+            .unwrap()
+            .id;
+        // No approval endpoint is configured, so a required approval is a refusal.
+        let (status, body) = call(
+            &router,
+            "PUT",
+            &format!("/api/sessions/{id}/clipboard"),
+            Some(token),
+            Some(r#"{"text":"hello"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(String::from_utf8_lossy(&body).contains("approval"));
+        // Reading the clipboard is not gated by approvals.
+        let (status, _) = call(
+            &router,
+            "GET",
+            &format!("/api/sessions/{id}/clipboard"),
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 }
