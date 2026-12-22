@@ -1,0 +1,20 @@
+[package]
+name = "arc-ssh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Non-interactive remote commands, file transfers and port tunnels through the system ssh and scp"
+publish = false
+
+[dependencies]
+arc-core = { path = "../arc-core" }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

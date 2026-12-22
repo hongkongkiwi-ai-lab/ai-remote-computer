@@ -1,0 +1,21 @@
+[package]
+name = "arc-ocr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Screen text for agents: tesseract OCR of RGBA8 frames, text search and numbered click targets"
+publish = false
+
+[dependencies]
+arc-core = { path = "../arc-core" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+ab_glyph = "0.2.33"
+imageproc = { version = "0.27.0", default-features = false, features = ["text"] }
+
+[lints]
+workspace = true
