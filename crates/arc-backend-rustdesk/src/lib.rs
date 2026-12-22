@@ -752,7 +752,14 @@ mod tests {
         backend.disconnect().await;
     }
 
+    /// A child that outlives the test unless killed; `sleep` does not exist on Windows.
     fn spawn_sleeper() -> Child {
+        #[cfg(windows)]
+        return Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
         Command::new("sleep").arg("30").spawn().unwrap()
     }
 

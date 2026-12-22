@@ -40,12 +40,23 @@ const H: u16 = 4;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Logged {
-    Pointer { mask: u8, x: u16, y: u16 },
-    Key { down: bool, keysym: u32 },
+    Pointer {
+        mask: u8,
+        x: u16,
+        y: u16,
+    },
+    Key {
+        down: bool,
+        keysym: u32,
+    },
     CutText(Vec<u8>),
     CutTextExtended(Vec<u8>),
-    UpdateRequest { incremental: bool },
+    UpdateRequest {
+        incremental: bool,
+    },
     Encodings(Vec<i32>),
+    /// The screen content used for full frames was replaced.
+    Screen,
 }
 
 #[derive(Debug, Clone)]
@@ -367,7 +378,10 @@ async fn serve(
                         }
                     }
                 }
-                Some(Script::Screen(pixels)) => screen = pixels,
+                Some(Script::Screen(pixels)) => {
+                    screen = pixels;
+                    push(Logged::Screen);
+                }
                 Some(Script::Resize(w, h)) => {
                     (width, height) = (w, h);
                     screen = pattern(w, h);
@@ -601,6 +615,7 @@ async fn refresh_returns_new_screen_content() {
     let mut red = pattern(W, H);
     red[0..4].copy_from_slice(&[255, 0, 0, 0]);
     server.send(Script::Screen(red));
+    wait_until(|| server.log().contains(&Logged::Screen)).await;
     let frame = backend
         .refresh(Duration::from_secs(5))
         .await

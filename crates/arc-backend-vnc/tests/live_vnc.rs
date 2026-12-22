@@ -123,20 +123,33 @@ async fn live_vnc_shows_the_desktop_and_accepts_typing() {
         summary.frame.as_ref().unwrap().width,
         summary.frame.as_ref().unwrap().height
     );
-    let Capture::Image(shot) = session
-        .screenshot(&ScreenshotOptions {
-            max_width: Some(640),
-            ..ScreenshotOptions::default()
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected an image")
-    };
-    assert_eq!(shot.map.scale_x, 2.0);
+    // The terminal, the clock and the blue root are drawn shortly after the
+    // session connects; every screenshot asks the server for a fresh full frame.
+    let mut colours = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while colours < 3 && tokio::time::Instant::now() < deadline {
+        let Capture::Image(shot) = session
+            .screenshot(&ScreenshotOptions {
+                max_width: Some(640),
+                ..ScreenshotOptions::default()
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected an image")
+        };
+        assert_eq!(shot.map.scale_x, 2.0);
+        colours = sample_colours(&shot.frame);
+        if colours < 3 {
+            let _ = session
+                .wait_for_change(Duration::from_secs(2), None)
+                .await
+                .unwrap();
+        }
+    }
     assert!(
-        sample_colours(&shot.frame) >= 3,
-        "the desktop should show a terminal and a clock on a blue root"
+        colours >= 3,
+        "the desktop should show a terminal and a clock on a blue root, found {colours} sampled colours"
     );
 
     type_and_expect_change(&session, "echo arc-live-42\n").await;

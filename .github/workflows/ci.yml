@@ -24,6 +24,7 @@ jobs:
     steps:
       - name: Check out (SHA-256 repository)
         # actions/checkout cannot fetch SHA-256 repositories; plain git can.
+        shell: bash
         run: |
           git init --object-format=sha256 -q
           auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' '${{ github.token }}' | base64 | tr -d '\n')"
@@ -50,6 +51,7 @@ jobs:
     steps:
       - name: Check out (SHA-256 repository)
         # actions/checkout cannot fetch SHA-256 repositories; plain git can.
+        shell: bash
         run: |
           git init --object-format=sha256 -q
           auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' '${{ github.token }}' | base64 | tr -d '\n')"
@@ -69,6 +71,7 @@ jobs:
     steps:
       - name: Check out (SHA-256 repository)
         # actions/checkout cannot fetch SHA-256 repositories; plain git can.
+        shell: bash
         run: |
           git init --object-format=sha256 -q
           auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' '${{ github.token }}' | base64 | tr -d '\n')"
@@ -80,11 +83,23 @@ jobs:
       - name: VNC fixture (Xvfb + x11vnc)
         run: |
           docker build -t arc-test-vnc tests/fixtures/vnc
-          docker run -d --rm -p 5901:5900 arc-test-vnc
+          docker run -d --rm --name arc-test-vnc -p 5901:5900 arc-test-vnc
       - name: RDP fixture (xrdp)
         run: |
           docker build -t arc-test-rdp tests/fixtures/rdp
-          docker run -d --rm -p 3390:3389 arc-test-rdp
+          docker run -d --rm --name arc-test-rdp -p 3390:3389 arc-test-rdp
+      - name: Wait for the fixtures to listen
+        run: |
+          # Docker's port proxy accepts before the server does, so probe inside the containers.
+          for container_port in arc-test-vnc:5900 arc-test-rdp:3389; do
+            container=${container_port%%:*}
+            port=${container_port##*:}
+            for _ in $(seq 1 60); do
+              docker exec "$container" bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null && break
+              sleep 1
+            done
+          done
+          docker ps --filter name=arc-test --format '{{.Names}} {{.Status}}'
       - name: Live VNC test
         run: cargo test -p arc-backend-vnc --test live_vnc -- --ignored --nocapture
         env:
