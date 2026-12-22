@@ -85,6 +85,14 @@ names), say so in the code and tests rather than reading the AGPL source.
   on Ubuntu. Run them when touching a backend.
 - The MCP stdio smoke test is `crates/arc-cli/tests/mcp_stdio.rs`.
 
+## Git
+
+This repository uses the SHA-256 object format. GitHub Actions cannot check
+such a repository out with `actions/checkout`, so the workflow fetches with
+plain git (`git init --object-format=sha256`, then `git fetch` by commit);
+keep that step when editing CI. A clone inherits the format; when creating a
+repository by hand use `git init --object-format=sha256`.
+
 ## Pull requests
 
 - State the regression surface: which existing files and runtime paths changed
