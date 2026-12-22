@@ -1,0 +1,1011 @@
+//! Windows Remote Desktop backend built on IronRDP's client engine.
+//!
+//! The backend negotiates CredSSP (NLA) or TLS with the server, renders the
+//! classic bitmap graphics path (which needs no H.264 decoder), forwards pointer
+//! and keyboard input, and exchanges plain-text clipboard contents over CLIPRDR.
+//! Unlike VNC, RDP pushes every desktop change, so a frame is always current and
+//! `refresh` simply returns the newest one.
+
+mod cliprdr;
+mod keys;
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
+
+use arc_core::Protocol;
+use arc_core::SecretString;
+use arc_core::backend::{
+    BackendCapabilities, BackendFactory, ClipboardOp, DisplayInfo, Endpoint, SessionBackend,
+};
+use arc_core::coords::Point;
+use arc_core::error::{Error, Result};
+use arc_core::frame::{Frame, buffer_len};
+use arc_core::input::{ButtonState, InputEvent, Key, PointerButton};
+use async_trait::async_trait;
+use cliprdr::{ClipEvent, ClipboardProxy, HeadlessCliprdrFactory, PendingPaste};
+use ironrdp::client::config::{ClipboardType, ConfigBuilder, Destination};
+use ironrdp::client::output_channel;
+use ironrdp::client::rdp::{
+    AutoReconnectDecision, RdpClient, RdpInputEvent, RdpInputSender, RdpOutputEvent,
+};
+use ironrdp::cliprdr::backend::ClipboardMessage;
+use ironrdp::cliprdr::pdu::{ClipboardFormat, ClipboardFormatId};
+use ironrdp::connector::ConnectorError;
+use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
+use ironrdp::pdu::input::mouse::{MousePdu, PointerFlags};
+use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
+use keys::{Plan, Scan};
+use smallvec::SmallVec;
+use tokio::sync::{mpsc, watch};
+
+/// Computer name sent to the server (GCC allows 16 characters).
+const CLIENT_NAME: &str = "ARC-GATEWAY";
+/// How long the first frame may take after the connection attempt starts.
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_WHEEL_NOTCHES: i32 = 200;
+/// One wheel notch is 120 rotation units (MS-RDPBCGR).
+const WHEEL_UNITS: i16 = 120;
+const SHIFT: Scan = Scan {
+    code: 0x2a,
+    prefix: keys::Prefix::None,
+};
+
+fn lock<'a, T>(mutex: &'a Mutex<T>, what: &str) -> Result<MutexGuard<'a, T>> {
+    mutex
+        .lock()
+        .map_err(|_| Error::Backend(format!("{what} lock poisoned")))
+}
+
+#[derive(Debug, Clone)]
+enum RdpState {
+    Connecting,
+    Connected,
+    Reconnecting,
+    Ended(Error),
+}
+
+/// Desktop pixels: the decode buffer always mirrors the newest frame.
+struct Framebuffer {
+    width: u32,
+    height: u32,
+    decode: Vec<u8>,
+    published: Option<Arc<Frame>>,
+    generation: u64,
+}
+
+impl Framebuffer {
+    fn new() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            decode: Vec::new(),
+            published: None,
+            generation: 0,
+        }
+    }
+
+    /// Resets to a blank desktop of `width` x `height`.
+    fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        self.width = width;
+        self.height = height;
+        self.decode = vec![0u8; buffer_len(width, height)?];
+        self.published = None;
+        Ok(())
+    }
+
+    /// Paints a region of `0x00RRGGBB` pixels. `desktop` is the full desktop size
+    /// the update was laid out for; `pixels` holds `region.1` rows of `region.0`
+    /// pixels each.
+    fn apply(
+        &mut self,
+        x: u16,
+        y: u16,
+        desktop: (u16, u16),
+        region: (u16, u16),
+        pixels: &[u32],
+    ) -> Result<()> {
+        if (self.width, self.height) != (u32::from(desktop.0), u32::from(desktop.1)) {
+            self.resize(u32::from(desktop.0), u32::from(desktop.1))?;
+        }
+        let (x, y) = (usize::from(x), usize::from(y));
+        let (rw, rh) = (usize::from(region.0), usize::from(region.1));
+        let (w, h) = (self.width as usize, self.height as usize);
+        if pixels.len() < rw * rh {
+            return Err(Error::Protocol(format!(
+                "RDP update has {} pixels for a {rw}x{rh} region",
+                pixels.len()
+            )));
+        }
+        let rows = pixels.chunks_exact(rw).take(rh);
+        for (row, source) in rows.enumerate().filter(|(row, _)| y + row < h) {
+            let start = ((y + row) * w + x) * 4;
+            let dst = self
+                .decode
+                .get_mut(start..start + rw * 4)
+                .ok_or_else(|| Error::Protocol("RDP update lies outside the desktop".into()))?;
+            for (dst, value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(source) {
+                *dst = [(value >> 16) as u8, (value >> 8) as u8, *value as u8, 255];
+            }
+        }
+        self.publish()
+    }
+
+    /// Publishes the decoded pixels as the newest frame. While nobody else holds
+    /// the published frame it is updated in place; otherwise a new frame with a
+    /// copy is created.
+    fn publish(&mut self) -> Result<()> {
+        self.generation += 1;
+        if let Some(frame) = self.published.as_mut().and_then(Arc::get_mut)
+            && let Some(buffer) = Arc::get_mut(&mut frame.pixels)
+        {
+            buffer.copy_from_slice(&self.decode);
+            frame.generation = self.generation;
+            frame.captured_at = SystemTime::now();
+            return Ok(());
+        }
+        self.published = Some(Arc::new(Frame::new(
+            self.width,
+            self.height,
+            self.generation,
+            Arc::from(self.decode.clone()),
+        )?));
+        Ok(())
+    }
+}
+
+struct Shared {
+    fb: Mutex<Framebuffer>,
+    generation: watch::Sender<u64>,
+    clipboard: watch::Sender<Option<Arc<String>>>,
+    state: watch::Sender<RdpState>,
+    description: Mutex<String>,
+    /// The session's input queue, present while a connection is being driven.
+    input: Mutex<Option<RdpInputSender>>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            fb: Mutex::new(Framebuffer::new()),
+            generation: watch::channel(0).0,
+            clipboard: watch::channel(None).0,
+            state: watch::channel(RdpState::Connecting).0,
+            description: Mutex::new(String::new()),
+            input: Mutex::new(None),
+        }
+    }
+
+    fn state(&self) -> RdpState {
+        self.state.borrow().clone()
+    }
+
+    fn frame(&self) -> Option<Frame> {
+        lock(&self.fb, "framebuffer")
+            .ok()?
+            .published
+            .as_deref()
+            .cloned()
+    }
+
+    fn apply(
+        &self,
+        x: u16,
+        y: u16,
+        desktop: (u16, u16),
+        region: (u16, u16),
+        pixels: &[u32],
+    ) -> Result<()> {
+        let mut fb = lock(&self.fb, "framebuffer")?;
+        let result = fb.apply(x, y, desktop, region, pixels);
+        let generation = fb.generation;
+        drop(fb);
+        let _ = self.generation.send_replace(generation);
+        result
+    }
+
+    fn end(&self, error: Error) {
+        let _ = self.state.send_if_modified(|state| {
+            if matches!(state, RdpState::Ended(_)) {
+                false
+            } else {
+                *state = RdpState::Ended(error.clone());
+                true
+            }
+        });
+    }
+}
+
+/// Windows Remote Desktop backend.
+pub struct RdpBackend {
+    host: String,
+    port: u16,
+    username: String,
+    domain: Option<String>,
+    password: SecretString,
+    strict_tls: bool,
+    /// Desktop size requested through Display Control when both are set.
+    desktop: Option<(u16, u16)>,
+    shared: Arc<Shared>,
+    /// Text announced to the remote clipboard, served when the remote pastes.
+    pending_paste: PendingPaste,
+    /// The task forwarding session events; it ends when the session thread does.
+    driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pressed: Mutex<Pressed>,
+}
+
+#[derive(Default)]
+struct Pressed {
+    scans: HashSet<Scan>,
+    unicode: HashSet<u16>,
+    /// How each held key was sent, so the release matches the press.
+    kinds: HashMap<Key, Plan>,
+    /// The key for which Shift was pressed on the caller's behalf.
+    synthetic_shift: Option<Key>,
+    buttons: u8,
+    x: u16,
+    y: u16,
+}
+
+impl Pressed {
+    fn shift_held(&self) -> bool {
+        self.scans.contains(&SHIFT)
+            || self.scans.contains(&Scan {
+                code: 0x36,
+                prefix: keys::Prefix::None,
+            })
+    }
+
+    fn shortcut_held(&self) -> bool {
+        const CTRL_L: Scan = Scan {
+            code: 0x1d,
+            prefix: keys::Prefix::None,
+        };
+        const CTRL_R: Scan = Scan {
+            code: 0x1d,
+            prefix: keys::Prefix::Extended,
+        };
+        const ALT_L: Scan = Scan {
+            code: 0x38,
+            prefix: keys::Prefix::None,
+        };
+        const ALT_R: Scan = Scan {
+            code: 0x38,
+            prefix: keys::Prefix::Extended,
+        };
+        const META_L: Scan = Scan {
+            code: 0x5b,
+            prefix: keys::Prefix::Extended,
+        };
+        const META_R: Scan = Scan {
+            code: 0x5c,
+            prefix: keys::Prefix::Extended,
+        };
+        [CTRL_L, CTRL_R, ALT_L, ALT_R, META_L, META_R]
+            .iter()
+            .any(|scan| self.scans.contains(scan))
+    }
+}
+
+impl fmt::Debug for RdpBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RdpBackend")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .finish()
+    }
+}
+
+impl RdpBackend {
+    /// Builds an unconnected backend from a device endpoint.
+    pub fn new(endpoint: &Endpoint) -> Result<Self> {
+        endpoint.validate()?;
+        let port = endpoint
+            .effective_port()
+            .ok_or_else(|| Error::InvalidArgument("rdp devices need a port".into()))?;
+        let username = endpoint
+            .username
+            .clone()
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| Error::InvalidArgument("rdp devices need a username".into()))?;
+        let password = endpoint
+            .password
+            .clone()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| Error::InvalidArgument("rdp devices need a password".into()))?;
+        let strict_tls = match endpoint.option("tls") {
+            None | Some("accept-untrusted") => false,
+            Some("strict") => true,
+            Some(other) => {
+                return Err(Error::InvalidArgument(format!(
+                    "unknown rdp tls option {other:?} (strict or accept-untrusted)"
+                )));
+            }
+        };
+        let desktop = match (endpoint.option("width"), endpoint.option("height")) {
+            (Some(width), Some(height)) => {
+                let dimension = |value: &str, name: &str| -> Result<u16> {
+                    let parsed: u16 = value.trim().parse().map_err(|_| {
+                        Error::InvalidArgument(format!("rdp option {name} must be a number"))
+                    })?;
+                    if !(640..=8192).contains(&parsed) {
+                        return Err(Error::InvalidArgument(format!(
+                            "rdp option {name} must be between 640 and 8192"
+                        )));
+                    }
+                    Ok(parsed)
+                };
+                Some((dimension(width, "width")?, dimension(height, "height")?))
+            }
+            _ => None,
+        };
+        Ok(Self {
+            host: endpoint.host.clone(),
+            port,
+            username,
+            domain: endpoint.option("domain").map(str::to_string),
+            password,
+            strict_tls,
+            desktop,
+            shared: Arc::new(Shared::new()),
+            pending_paste: Arc::new(Mutex::new(None)),
+            driver: Mutex::new(None),
+            pressed: Mutex::new(Pressed::default()),
+        })
+    }
+
+    fn build_config(&self) -> Result<ironrdp::client::config::Config> {
+        let destination = Destination::new(format!("{}:{}", self.host, self.port))
+            .map_err(|e| Error::InvalidArgument(format!("rdp host {:?}: {e}", self.host)))?;
+        let mut builder = ConfigBuilder::new()
+            .with_destination(destination)
+            .with_username(self.username.clone())
+            .with_password(self.password.expose().to_string())
+            // Identity reported to the server; the build number is the
+            // Windows 10 2004 value most servers expect.
+            .with_client_build(19041)
+            .with_client_dir("C:\\Windows\\System32\\mstscax.dll")
+            .with_client_name(CLIENT_NAME)
+            .with_platform(MajorPlatformType::WINDOWS)
+            // Agents pass explicit credentials, so the server should not show a logon prompt.
+            .with_autologon(true)
+            // The classic bitmap path works on every server and needs no H.264 decoder.
+            .with_graphics_pipeline(false)
+            .with_clipboard(ClipboardType::Enable);
+        if let Some(domain) = &self.domain {
+            builder = builder.with_domain(domain.clone());
+        }
+        if self.strict_tls {
+            builder =
+                builder.with_certificate_validation(ironrdp_tls::CertificateValidation::Strict);
+        }
+        if let Some((width, height)) = self.desktop {
+            builder = builder
+                .with_desktop_width(width)
+                .with_desktop_height(height);
+        }
+        builder
+            .build()
+            .map_err(|e| Error::InvalidArgument(format!("rdp configuration: {e}")))
+    }
+
+    fn sender(&self) -> Result<RdpInputSender> {
+        lock(&self.shared.input, "input queue")?
+            .clone()
+            .ok_or_else(|| Error::NotConnected("disconnected".into()))
+    }
+
+    /// Asks the session loop to exit; it ends on its own once the server acks.
+    fn stop_driver(&self) {
+        if let Ok(mut input) = self.shared.input.lock()
+            && let Some(input) = input.take()
+        {
+            input.request_close();
+        }
+        self.driver.lock().ok().and_then(|mut driver| driver.take());
+    }
+
+    fn pointer(&self, pressed: &Pressed, flags: PointerFlags, units: i16) -> FastPathInputEvent {
+        FastPathInputEvent::MouseEvent(MousePdu {
+            x_position: pressed.x,
+            y_position: pressed.y,
+            flags,
+            number_of_wheel_rotation_units: units,
+        })
+    }
+
+    fn wheel(
+        &self,
+        pressed: &Pressed,
+        horizontal: bool,
+        positive: bool,
+        notches: u32,
+        out: &mut Vec<FastPathInputEvent>,
+    ) {
+        let axis = if horizontal {
+            PointerFlags::HORIZONTAL_WHEEL
+        } else {
+            PointerFlags::VERTICAL_WHEEL
+        };
+        // Positive vertical units scroll up (away from the user); positive horizontal units scroll right.
+        let units = if horizontal == positive {
+            WHEEL_UNITS
+        } else {
+            -WHEEL_UNITS
+        };
+        for _ in 0..notches.min(u32::try_from(MAX_WHEEL_NOTCHES).unwrap_or(1)) {
+            out.push(self.pointer(pressed, PointerFlags::DOWN | axis, units));
+        }
+    }
+
+    fn encode_input(&self, events: &[InputEvent]) -> Result<Vec<FastPathInputEvent>> {
+        if !matches!(self.shared.state(), RdpState::Connected) {
+            return Err(Error::NotConnected(self.shared.state().label().to_string()));
+        }
+        let mut out = Vec::with_capacity(events.len() * 2);
+        let (fb_w, fb_h) = {
+            let fb = lock(&self.shared.fb, "framebuffer")?;
+            (fb.width, fb.height)
+        };
+        let mut pressed = lock(&self.pressed, "pressed-key")?;
+        for event in events {
+            match *event {
+                InputEvent::Move { x, y } => {
+                    (pressed.x, pressed.y) = Point { x, y }.clamp_to(fb_w, fb_h);
+                    out.push(self.pointer(&pressed, PointerFlags::MOVE, 0));
+                }
+                InputEvent::Button { button, state } => match button {
+                    PointerButton::WheelUp => self.wheel(
+                        &pressed,
+                        false,
+                        true,
+                        u32::from(state == ButtonState::Down),
+                        &mut out,
+                    ),
+                    PointerButton::WheelDown => self.wheel(
+                        &pressed,
+                        false,
+                        false,
+                        u32::from(state == ButtonState::Down),
+                        &mut out,
+                    ),
+                    PointerButton::WheelLeft => self.wheel(
+                        &pressed,
+                        true,
+                        false,
+                        u32::from(state == ButtonState::Down),
+                        &mut out,
+                    ),
+                    PointerButton::WheelRight => self.wheel(
+                        &pressed,
+                        true,
+                        true,
+                        u32::from(state == ButtonState::Down),
+                        &mut out,
+                    ),
+                    PointerButton::Back | PointerButton::Forward => {
+                        return Err(Error::Unsupported(
+                            "rdp",
+                            "back and forward mouse buttons".into(),
+                        ));
+                    }
+                    PointerButton::Left | PointerButton::Middle | PointerButton::Right => {
+                        let flag = match button {
+                            PointerButton::Left => PointerFlags::LEFT_BUTTON,
+                            PointerButton::Middle => PointerFlags::MIDDLE_BUTTON_OR_WHEEL,
+                            PointerButton::Right => PointerFlags::RIGHT_BUTTON,
+                            PointerButton::WheelUp
+                            | PointerButton::WheelDown
+                            | PointerButton::WheelLeft
+                            | PointerButton::WheelRight
+                            | PointerButton::Back
+                            | PointerButton::Forward => {
+                                unreachable!("handled above")
+                            }
+                        };
+                        if state == ButtonState::Down {
+                            pressed.buttons |= button_bit(button);
+                            out.push(self.pointer(&pressed, PointerFlags::DOWN | flag, 0));
+                        } else {
+                            pressed.buttons &= !button_bit(button);
+                            out.push(self.pointer(&pressed, flag, 0));
+                        }
+                    }
+                },
+                InputEvent::Wheel {
+                    horizontal,
+                    vertical,
+                } => {
+                    let vertical = vertical.clamp(-MAX_WHEEL_NOTCHES, MAX_WHEEL_NOTCHES);
+                    let horizontal = horizontal.clamp(-MAX_WHEEL_NOTCHES, MAX_WHEEL_NOTCHES);
+                    if vertical != 0 {
+                        self.wheel(
+                            &pressed,
+                            false,
+                            vertical < 0,
+                            vertical.unsigned_abs(),
+                            &mut out,
+                        );
+                    }
+                    if horizontal != 0 {
+                        self.wheel(
+                            &pressed,
+                            true,
+                            horizontal > 0,
+                            horizontal.unsigned_abs(),
+                            &mut out,
+                        );
+                    }
+                }
+                InputEvent::Key { key, state } => match state {
+                    ButtonState::Down => {
+                        if let Some((press, _)) = keys::sequence(key) {
+                            out.extend(press);
+                            pressed.kinds.insert(key, Plan::Sequence);
+                            continue;
+                        }
+                        let Some((plan, synthetic)) =
+                            keys::plan(key, pressed.shift_held(), pressed.shortcut_held())
+                        else {
+                            continue;
+                        };
+                        if synthetic {
+                            out.push(keys::event(SHIFT, true));
+                            pressed.scans.insert(SHIFT);
+                            pressed.synthetic_shift = Some(key);
+                        }
+                        match &plan {
+                            Plan::Scans(scans) => {
+                                for scan in scans {
+                                    out.push(keys::event(*scan, true));
+                                    pressed.scans.insert(*scan);
+                                }
+                            }
+                            Plan::Unicode(unit) => {
+                                out.push(FastPathInputEvent::UnicodeKeyboardEvent(
+                                    KeyboardFlags::empty(),
+                                    *unit,
+                                ));
+                                pressed.unicode.insert(*unit);
+                            }
+                            Plan::Sequence => {}
+                        }
+                        pressed.kinds.insert(key, plan);
+                    }
+                    ButtonState::Up => {
+                        let synthetic = pressed
+                            .synthetic_shift
+                            .take_if(|owner| *owner == key)
+                            .is_some();
+                        match pressed.kinds.remove(&key) {
+                            Some(Plan::Scans(scans)) => {
+                                for scan in scans.iter().rev() {
+                                    out.push(keys::event(*scan, false));
+                                    pressed.scans.remove(scan);
+                                }
+                            }
+                            Some(Plan::Unicode(unit)) => {
+                                out.push(FastPathInputEvent::UnicodeKeyboardEvent(
+                                    KeyboardFlags::RELEASE,
+                                    unit,
+                                ));
+                                pressed.unicode.remove(&unit);
+                            }
+                            Some(Plan::Sequence) => {
+                                if let Some((_, release)) = keys::sequence(key) {
+                                    out.extend(release);
+                                }
+                            }
+                            None => {}
+                        }
+                        if synthetic {
+                            out.push(keys::event(SHIFT, false));
+                            pressed.scans.remove(&SHIFT);
+                        }
+                    }
+                },
+            }
+        }
+        Ok(out)
+    }
+
+    /// Key-up and button-up events for everything this backend pressed.
+    fn release_events(&self) -> Vec<FastPathInputEvent> {
+        let Ok(mut pressed) = self.pressed.lock() else {
+            return Vec::new();
+        };
+        let mut out: Vec<FastPathInputEvent> = pressed
+            .scans
+            .drain()
+            .map(|scan| keys::event(scan, false))
+            .collect();
+        out.extend(
+            pressed
+                .unicode
+                .drain()
+                .map(|unit| FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, unit)),
+        );
+        pressed.kinds.clear();
+        pressed.synthetic_shift = None;
+        if pressed.buttons != 0 {
+            pressed.buttons = 0;
+            out.push(self.pointer(&pressed, PointerFlags::empty(), 0));
+        }
+        out
+    }
+
+    async fn send(&self, events: Vec<FastPathInputEvent>) -> Result<()> {
+        // One fast-path PDU carries at most 255 events.
+        for chunk in events.chunks(64) {
+            let mut batch: SmallVec<[FastPathInputEvent; 2]> = SmallVec::new();
+            batch.extend_from_slice(chunk);
+            self.sender()?
+                .try_send(RdpInputEvent::FastPath(batch))
+                .map_err(|_| Error::NotConnected("RDP session is shutting down".into()))?;
+        }
+        Ok(())
+    }
+}
+
+fn button_bit(button: PointerButton) -> u8 {
+    match button {
+        PointerButton::Left => 1,
+        PointerButton::Middle => 2,
+        PointerButton::Right => 4,
+        PointerButton::Back | PointerButton::Forward => 8,
+        PointerButton::WheelUp
+        | PointerButton::WheelDown
+        | PointerButton::WheelLeft
+        | PointerButton::WheelRight => 0,
+    }
+}
+
+impl RdpState {
+    fn label(&self) -> &'static str {
+        match self {
+            RdpState::Connecting => "connecting",
+            RdpState::Connected => "connected",
+            RdpState::Reconnecting => "reconnecting",
+            RdpState::Ended(_) => "ended",
+        }
+    }
+}
+
+/// Connection failures that are about credentials rather than the network.
+fn classify(error: &ConnectorError) -> Error {
+    let debug = format!("{error:?}");
+    let text = debug.to_lowercase();
+    const CREDENTIAL_HINTS: [&str; 5] = [
+        "logon",
+        "credential",
+        "password",
+        "account",
+        "access denied",
+    ];
+    if CREDENTIAL_HINTS.iter().any(|hint| text.contains(hint)) {
+        Error::AuthFailed(debug)
+    } else {
+        Error::ConnectionClosed(format!("RDP connection failed: {debug}"))
+    }
+}
+
+/// Runs one connection: forwards clipboard traffic and consumes output events
+/// until the session ends.
+async fn drive(
+    config: ironrdp::client::config::Config,
+    shared: Arc<Shared>,
+    proxy: Arc<ClipboardProxy>,
+    clipboard_out: mpsc::UnboundedReceiver<ClipboardMessage>,
+    pending: PendingPaste,
+    desktop: Option<(u16, u16)>,
+) {
+    let (out_tx, mut out_rx) = output_channel::output_channel(64);
+    let (event_tx, event_rx) = mpsc::unbounded_channel::<ClipEvent>();
+    let factory = HeadlessCliprdrFactory::new(proxy.clone(), event_tx, pending);
+    let client = RdpClient::new(config, out_tx)
+        .with_desktop_updates()
+        .with_cliprdr_backend_factory(Box::new(factory));
+    let input = client.input_sender();
+    if let Ok(mut slot) = shared.input.lock() {
+        *slot = Some(input.clone());
+    }
+    // The session loop is single-threaded by design (`RdpClient::run` is not
+    // `Send`), so it gets its own thread and runtime.
+    let spawned = std::thread::Builder::new()
+        .name("arc-rdp-session".into())
+        .spawn(move || {
+            let session = async move { client.run().await };
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(session),
+                Err(error) => tracing::error!(%error, "cannot start the RDP session runtime"),
+            }
+        });
+    if let Err(error) = spawned {
+        shared.end(Error::Backend(format!(
+            "cannot start the RDP session thread: {error}"
+        )));
+        return;
+    }
+    let mut clipboard_out = Some(clipboard_out);
+    let mut clip_events = Some(event_rx);
+    let outcome: Result<()> = async {
+        loop {
+            tokio::select! {
+                message = async { match clipboard_out.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
+                    match message {
+                        Some(message) => {
+                            if input.send_clipboard(message).is_err() {
+                                break;
+                            }
+                        }
+                        None => clipboard_out = None,
+                    }
+                }
+                event = async { match clip_events.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
+                    match event {
+                        Some(ClipEvent::RemoteText(text)) => { let _ = shared.clipboard.send_replace(Some(Arc::new(text))); }
+                        None => clip_events = None,
+                    }
+                }
+                event = out_rx.recv() => {
+                    match event {
+                        Some(event) => handle_event(&shared, &input, event, desktop).await?,
+                        None => break,
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+    let error = outcome
+        .err()
+        .unwrap_or_else(|| Error::ConnectionClosed("RDP session ended".into()));
+    shared.end(error);
+}
+
+async fn handle_event(
+    shared: &Shared,
+    input: &RdpInputSender,
+    event: RdpOutputEvent,
+    desktop: Option<(u16, u16)>,
+) -> Result<()> {
+    match event {
+        RdpOutputEvent::Connected => {
+            let _ = shared.state.send_replace(RdpState::Connected);
+            if let Some((width, height)) = desktop {
+                let _ = input.try_send(RdpInputEvent::Resize {
+                    width,
+                    height,
+                    scale_factor: 100,
+                    physical_size: None,
+                });
+            }
+        }
+        RdpOutputEvent::Image {
+            buffer,
+            width,
+            height,
+        } => {
+            shared.apply(
+                0,
+                0,
+                (width.get(), height.get()),
+                (width.get(), height.get()),
+                &buffer,
+            )?;
+        }
+        RdpOutputEvent::DesktopUpdate(update) => {
+            let region = update.region();
+            let (rw, rh) = (
+                region.right - region.left + 1,
+                region.bottom - region.top + 1,
+            );
+            shared.apply(
+                region.left,
+                region.top,
+                (update.width().get(), update.height().get()),
+                (rw, rh),
+                update.buffer(),
+            )?;
+        }
+        RdpOutputEvent::AutoReconnecting { response, .. } => {
+            let _ = shared.state.send_replace(RdpState::Reconnecting);
+            let _ = response.send(AutoReconnectDecision::Continue);
+        }
+        RdpOutputEvent::AutoReconnected => {
+            let _ = shared.state.send_replace(RdpState::Connected);
+        }
+        RdpOutputEvent::ConnectionFailure(error) => return Err(classify(&error)),
+        RdpOutputEvent::LogonError(info) => {
+            tracing::warn!(?info, "RDP server reported a logon error");
+        }
+        RdpOutputEvent::Terminated(result) => {
+            return Err(match result {
+                Ok(reason) => Error::ConnectionClosed(format!("RDP session ended: {reason:?}")),
+                Err(error) => Error::ConnectionClosed(format!("RDP session error: {error}")),
+            });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl SessionBackend for RdpBackend {
+    fn protocol(&self) -> Protocol {
+        Protocol::Rdp
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            clipboard: true,
+            resize: true,
+            ..BackendCapabilities::default()
+        }
+    }
+
+    fn describe(&self) -> String {
+        lock(&self.shared.description, "description")
+            .map(|d| d.clone())
+            .unwrap_or_default()
+    }
+
+    async fn connect(&self) -> Result<()> {
+        self.stop_driver();
+        let config = self.build_config()?;
+        {
+            let mut fb = lock(&self.shared.fb, "framebuffer")?;
+            *fb = Framebuffer::new();
+            let _ = self.shared.generation.send_replace(0);
+        }
+        let _ = self.shared.state.send_replace(RdpState::Connecting);
+        let domain = self
+            .domain
+            .as_deref()
+            .map(|d| format!("@{d}"))
+            .unwrap_or_default();
+        *lock(&self.shared.description, "description")? = format!(
+            "rdp://{}:{} as {}{}",
+            self.host, self.port, self.username, domain
+        );
+
+        let (clipboard_tx, clipboard_rx) = mpsc::unbounded_channel::<ClipboardMessage>();
+        let task = tokio::spawn(drive(
+            config,
+            self.shared.clone(),
+            ClipboardProxy::new(clipboard_tx),
+            clipboard_rx,
+            self.pending_paste.clone(),
+            self.desktop,
+        ));
+        *lock(&self.driver, "driver task")? = Some(task);
+
+        let deadline = tokio::time::Instant::now() + FIRST_FRAME_TIMEOUT;
+        loop {
+            match self.shared.state() {
+                RdpState::Ended(error) => return Err(error),
+                RdpState::Connected if self.shared.frame().is_some() => return Ok(()),
+                _ => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                self.stop_driver();
+                let error = Error::Timeout("first frame from the RDP server".into());
+                self.shared.end(error.clone());
+                return Err(error);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn wait_until_closed(&self) {
+        let mut state = self.shared.state.subscribe();
+        loop {
+            if matches!(*state.borrow_and_update(), RdpState::Ended(_)) {
+                return;
+            }
+            if state.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn last_error(&self) -> Option<Error> {
+        match self.shared.state() {
+            RdpState::Ended(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    fn frame(&self) -> Option<Frame> {
+        self.shared.frame()
+    }
+
+    async fn frame_after(&self, after: u64, timeout: Duration) -> Result<Option<Frame>> {
+        let mut generation = self.shared.generation.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if *generation.borrow_and_update() > after {
+                return Ok(self.frame());
+            }
+            if matches!(self.shared.state(), RdpState::Ended(_)) {
+                return Ok(None);
+            }
+            let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if budget.is_zero() {
+                return Ok(None);
+            }
+            let _ = tokio::time::timeout(budget, generation.changed()).await;
+        }
+    }
+
+    /// RDP pushes every change, so the newest frame is already current.
+    async fn refresh(&self, _: Duration) -> Result<Frame> {
+        if !matches!(self.shared.state(), RdpState::Connected) {
+            return Err(Error::NotConnected(self.shared.state().label().to_string()));
+        }
+        self.shared
+            .frame()
+            .ok_or_else(|| Error::NotConnected("no frame yet".into()))
+    }
+
+    async fn displays(&self) -> Result<Vec<DisplayInfo>> {
+        let fb = lock(&self.shared.fb, "framebuffer")?;
+        Ok(vec![DisplayInfo {
+            id: 0,
+            width: fb.width,
+            height: fb.height,
+            name: "0".into(),
+            primary: true,
+        }])
+    }
+
+    async fn input(&self, events: &[InputEvent]) -> Result<()> {
+        let encoded = self.encode_input(events)?;
+        self.send(encoded).await
+    }
+
+    async fn clipboard(&self, op: ClipboardOp) -> Result<Option<String>> {
+        match op {
+            ClipboardOp::Get => Ok(self.shared.clipboard.borrow().as_deref().cloned()),
+            ClipboardOp::Set { text } => {
+                *lock(&self.pending_paste, "pending paste")? = Some(text.clone());
+                let formats = vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
+                self.sender()?
+                    .send_clipboard(ClipboardMessage::SendInitiateCopy(formats))
+                    .map_err(|_| Error::NotConnected("RDP session is shutting down".into()))?;
+                let _ = self.shared.clipboard.send_replace(Some(Arc::new(text)));
+                Ok(None)
+            }
+        }
+    }
+
+    async fn disconnect(&self) {
+        let releases = self.release_events();
+        if !releases.is_empty() {
+            let _ = self.send(releases).await;
+        }
+        self.stop_driver();
+        self.shared
+            .end(Error::ConnectionClosed("session closed".into()));
+    }
+}
+
+/// Creates RDP backends.
+pub struct RdpFactory;
+
+#[async_trait]
+impl BackendFactory for RdpFactory {
+    fn protocol(&self) -> Protocol {
+        Protocol::Rdp
+    }
+
+    async fn create(&self, endpoint: &Endpoint) -> Result<Arc<dyn SessionBackend>> {
+        Ok(Arc::new(RdpBackend::new(endpoint)?))
+    }
+}

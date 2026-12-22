@@ -1,0 +1,66 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/hongkongkiwi-ai-lab/ai-remote-computer"
+authors = ["Hong Kong Kiwi AI Lab"]
+publish = false
+
+[workspace.dependencies]
+arc-core = { path = "crates/arc-core" }
+arc-store = { path = "crates/arc-store" }
+arc-policy = { path = "crates/arc-policy" }
+arc-backend-vnc = { path = "crates/arc-backend-vnc" }
+arc-backend-rdp = { path = "crates/arc-backend-rdp" }
+arc-backend-rustdesk = { path = "crates/arc-backend-rustdesk" }
+arc-server = { path = "crates/arc-server" }
+
+aes = "0.9"
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query", "macros"] }
+base64 = "0.22"
+chacha20poly1305 = "0.11"
+des = "0.9"
+clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
+dirs = "6"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ironrdp = { version = "0.19", default-features = false, features = ["client", "client-clipboard", "cliprdr", "connector", "core", "input", "pdu", "rustls"] }
+md-5 = "0.11"
+num-bigint = "0.5"
+rmcp = { version = "3.16", default-features = false, features = ["server", "macros", "base64", "transport-io", "transport-streamable-http-server"] }
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smallvec = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = "0.30"
+tokio-util = "0.7"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "std"] }
+zeroize = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,25 @@
+[package]
+name = "arc-backend-rdp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Windows Remote Desktop backend built on IronRDP"
+
+[dependencies]
+arc-core.workspace = true
+async-trait.workspace = true
+ironrdp.workspace = true
+ironrdp-tls = "0.3"
+serde_json.workspace = true
+smallvec.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

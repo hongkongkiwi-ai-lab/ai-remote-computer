@@ -1,0 +1,33 @@
+[package]
+name = "arc-backend-vnc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "VNC / RFB backend with VNC Authentication and macOS Screen Sharing (ARD) authentication"
+
+[dependencies]
+arc-core.workspace = true
+async-trait.workspace = true
+flate2.workspace = true
+getrandom.workspace = true
+md-5.workspace = true
+num-bigint.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dependencies.aes]
+workspace = true
+
+[dependencies.des]
+workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

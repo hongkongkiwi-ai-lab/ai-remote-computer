@@ -1,0 +1,32 @@
+[package]
+name = "arc-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "MCP (stdio and Streamable HTTP) and REST front end for ai-remote-computer"
+
+[dependencies]
+arc-core.workspace = true
+arc-policy.workspace = true
+arc-store.workspace = true
+axum.workspace = true
+base64.workspace = true
+rmcp.workspace = true
+schemars = { version = "1", default-features = false, features = ["derive"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true
+tower-service = "0.3"
+
+[lints]
+workspace = true
