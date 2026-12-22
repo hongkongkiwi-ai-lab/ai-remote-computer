@@ -17,14 +17,32 @@ Both speak RFB (RFC 6143). The client accepts server versions 3.3, 3.7 and 3.8
 | LastRect (-224) | end of update |
 | ExtendedClipboard (0xc0a1e5ce) | caps, notify, request, provide for UTF-8 text |
 
-Not implemented: Tight, TightPNG, ZRLE filters, VeNCrypt, TLS ("Tight
-security"), RSA-AES, cursor pseudo-encoding (the cursor is drawn by the
-server or absent).
+Transport security is VeNCrypt (security type 19) with its X.509 sub-types
+X509None (260), X509VNC (261) and X509Plain (262), chosen for the device's
+credentials. `tls=off|auto|required` (default `auto`) never uses TLS, uses it
+when offered and otherwise connects in the clear, or fails without it.
+`tls-verify=accept-untrusted` (default) takes any certificate and logs its
+subject and SHA-256 fingerprint; `tls-verify=strict` requires a chain to a
+system root and a matching host name; `tls-pin=sha256:<digest>` accepts only
+a leaf certificate with that digest. An RFB 3.3 server never gets TLS.
+Anonymous TLS (security type 18 and the TLSNone, TLSVNC and TLSPlain
+sub-types) cannot be established: servers run it on anonymous Diffie-Hellman,
+which the TLS library does not negotiate, so `tls=auto` falls back to a plain
+connection and `tls=required` fails.
+
+Not implemented: Tight, TightPNG, ZRLE filters, RSA-AES (security types 5, 6,
+13 and their 256-bit forms), cursor pseudo-encoding (the cursor is drawn by
+the server or absent). A server that offers none of the types the device accepts
+fails with "server offers ... but this device is configured for ..."; a
+server that needs a password from a device without one is an invalid
+argument.
 
 Authentication, in order of preference when the device has a user name and
 password: Apple Remote Desktop Diffie-Hellman (type 30), VNC Authentication
 (type 2), None (1). With only a password the order is VNC Authentication,
-ARD, None. `security` pins one method.
+ARD, None. The `security` option pins one method: `auto` (default), `none`,
+`vnc` (also written `vncauth`, `vnc-auth` or `password`) or `ard` (also `dh`,
+`mac` or `username`); anything else is an invalid argument.
 
 - **VNC Authentication**: the password (8 bytes, zero padded, each byte
   bit-reversed) is the DES key; the 16-byte challenge is encrypted with DES-ECB.
@@ -35,7 +53,8 @@ ARD, None. `security` pins one method.
 
 Update requests: exactly one incremental request is kept outstanding so the
 server pushes changes; `refresh()` sends a non-incremental request and waits for
-an update that covers the whole framebuffer.
+an update that covers the whole framebuffer. Set `ARC_DEBUG_HANDSHAKE=1` to
+print the header of every rectangle of every update to stderr.
 
 Clipboard: classic `ServerCutText` (Latin-1) is always accepted; when the server
 answers the extended-clipboard advertisement, text is exchanged as UTF-8
@@ -45,6 +64,13 @@ Keys: X11 keysyms. Characters are sent as Unicode keysyms (`0x0100xxxx`) with
 Shift added for upper-case and symbols unless Shift is already held; Meta maps
 to `Super_L`/`Super_R` (Command on macOS).
 
+`displays` reports the single framebuffer as display 0. The `back` and
+`forward` mouse buttons are not supported; the other buttons map to pointer
+buttons 1 to 3 and wheel notches to the wheel buttons.
+
+Verified live against Xvfb + x11vnc only; the ARD authentication has not been
+run against a Mac.
+
 ## RDP (`rdp`)
 
 Implemented with the `ironrdp` client engine (connector, CredSSP, session
@@ -52,17 +78,21 @@ loop, bitmap graphics, input, display control, CLIPRDR). The graphics pipeline
 (MS-RDPEGFX) is disabled, so the server uses the classic bitmap path and no
 H.264 decoder is needed.
 
-- **Credentials**: user and password; the domain comes from the `domain`
-  option. CredSSP (NLA) is used when the server offers it, otherwise TLS. The
-  client identifies as `ARC-GATEWAY` (Windows 10 build 19041) and asks the
-  server to log on without a prompt (`INFO_AUTOLOGON`).
+- **Credentials**: user and password are both required; the domain comes from
+  the `domain` option. CredSSP (NLA) is used when the server offers it,
+  otherwise TLS. The client identifies as `ARC-GATEWAY` (Windows 10 build
+  19041) and asks the server to log on without a prompt (`INFO_AUTOLOGON`).
 - **Servers**: Windows and xrdp 0.10 or newer. xrdp 0.9 and older send a
   placeholder licence certificate whose RSA modulus is shorter than 512 bits;
   IronRDP refuses it and the connection fails with "RSA public key modulus is
   shorter than 512 bits".
 - **TLS**: `tls=accept-untrusted` (default) or `tls=strict`.
-- **Desktop size**: with both `width` and `height` set, a Display Control resize
-  is requested after connection.
+- **Desktop size**: with both `width` and `height` set (each 640 to 8192) the
+  session asks for that desktop size.
+- **Keyboard layout**: `layout` is a Windows keyboard layout identifier (KLID)
+  in decimal (`1033`) or hex (`0x0409`), advertised to the server with the
+  client information. It does not change how `arc` encodes keys: text still
+  goes through Unicode events and shortcuts through US scan codes.
 - **Frames**: pushed by the server; `Image` (full) and `DesktopUpdate`
   (region) events update one framebuffer.
 - **Input**: mouse events with button flags; wheel as `VERTICAL_WHEEL` /
@@ -70,34 +100,79 @@ H.264 decoder is needed.
   codes with the `EXTENDED` flag where needed; text uses Unicode keyboard
   events (UTF-16 units, BMP only); a character pressed while Ctrl, Alt or Meta
   is held is sent as its US scan code so shortcuts fire. PrintScreen and Pause
-  are sent as their multi-key sequences.
+  are sent as their multi-key sequences. The `back` and `forward` mouse buttons
+  are not supported.
 - **Clipboard**: CF_UNICODETEXT only. `set` announces the format and serves the
   UTF-16LE text when the server requests it; `get` asks for the data when the
   server announces a copy.
 - **Reconnect**: IronRDP's auto-reconnect answers the server's cookie with
   `Continue`; the session shows `reconnecting` meanwhile.
 
+`displays` reports one display (id 0, primary).
+
 Not implemented: drive, printer, audio, smart card, RemoteApp, gateway
 transports, RemoteFX/H.264.
+
+Verified live against xrdp 0.10 only, which negotiates TLS security and has no
+NLA; CredSSP and the logon error a Windows server sends after a wrong password
+are unverified. After a wrong password xrdp itself shows an error dialog and
+keeps the session up, which `arc` cannot tell from a successful logon.
 
 ## RustDesk (`rustdesk`)
 
 `arc` runs the external `headless-client` from the RustDesk fork
-(`options.binary` or `ARC_RUSTDESK_CLIENT`) with
-`--id <ID> -s <server> --ws-bind 127.0.0.1 --ws-port <port> [--password-stdin]
-[-k <key>]` and talks JSON over its loopback WebSocket.
+(`options.binary` or `ARC_RUSTDESK_CLIENT`, else `headless-client` on `PATH`)
+with `--id <ID> -s <server> --ws-bind 127.0.0.1 --ws-port <port> [-k <key>]
+[--password-stdin]` and talks JSON over its loopback WebSocket. The device host
+must be the numeric RustDesk ID and the `server` option (`host:port`, the
+rendezvous server) is required; `key` is the server key.
 
 | `arc` operation | Sidecar frames |
 |---|---|
-| connect | poll `{"type":"status"}` until `state == "connected"`, then take a screenshot |
+| connect | poll `{"type":"status"}` until `state == "connected"` (60 s at most), then take a screenshot |
 | screenshot | `{"type":"screenshot","max_width":0,"format":"png"}` |
 | displays | `{"type":"screensize"}` |
 | move / buttons | `mousemove`, `mousedown`, `mouseup` |
 | wheel | `scroll` with `vertical`/`horizontal`/`delta` |
-| text | `type` with `text` |
+| text | `type` with `text`, one character per event |
 | keys | `keydown` / `keyup` with the key name |
 | disconnect | `release_all`, then stop the process |
 
+There is no push channel, so every screenshot is a fresh request and the frame
+generation changes only then. Clipboard access is not supported through the
+sidecar, and a `rustdesk` device with an `ssh` option is refused.
+
 The sidecar's document describes the request types but not every argument
 name; `scroll` and key names are best effort and marked experimental until
-they have been checked against a live target.
+they have been checked against a live target. The backend has only been run
+against a mock that speaks this protocol.
+
+## SSH companion (`ssh`, `ssh_options`)
+
+A `vnc`, `ard` or `rdp` device with an `ssh` option gets an SSH companion for
+the life of its session. `ssh` is the destination passed to `ssh`, for example
+`admin@192.168.1.10`; `ssh_options` is a comma-separated list of `-o` options
+(`Port=2222,IdentityFile=/path/to/key`; a comma separates options only when an
+allowed key follows it, so `Ciphers=a,b,c` stays whole). Everything goes
+through the system `ssh` and `scp` binaries, so `ssh_config`, `ssh-agent` and
+`known_hosts` apply. `BatchMode=yes` is always passed first and cannot be
+overridden, so nothing prompts and an unknown or changed host key is an
+authentication failure.
+
+- **Tunnel**: for `vnc` and `ard` the display connection runs through
+  `ssh -N -L 127.0.0.1:<port>:<display host>:<display port>`, so VNC and
+  Screen Sharing traffic is encrypted and the display port is reached from the
+  SSH host. The tunnel must be up before the display connects; otherwise the
+  session fails with the reason `ssh` printed.
+- **`terminal`** reaches whatever the SSH account may run: one command line,
+  through the account's login shell, with at most 120 s.
+- **`file_transfer`** reaches whatever the account may read and write with
+  `scp`. On the gateway side it is confined to the transfer directory.
+
+## OCR (`ocr_language`)
+
+The text tools are protocol-independent: they run on the frame `arc` already
+has. `ocr_language` is the tesseract language string for the device (`eng` by
+default, several as `eng+deu`); each part may only hold ASCII letters, digits
+and `_`. Recognition uses `--psm 11` (sparse text) and gives word boxes;
+matching rules are in [architecture.md](architecture.md#ocr).

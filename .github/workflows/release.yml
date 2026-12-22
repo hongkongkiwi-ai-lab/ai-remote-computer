@@ -1,0 +1,228 @@
+# Release packaging for `arc`: archives for five targets, a GitHub release with
+# SHA256SUMS, and the multi-arch image ghcr.io/hongkongkiwi-ai-lab/ai-remote-computer.
+#
+# A manual `workflow_dispatch` run is the dry run to use before tagging: it builds and
+# smoke-tests every target and the image, but publishes nothing. Only pushing a
+# `v<version>` tag whose version equals `workspace.package.version` in the root
+# Cargo.toml creates the GitHub release and pushes `:<version>` and `:latest`.
+# A manual run never publishes.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTC_WRAPPER: ""
+  IMAGE: ghcr.io/hongkongkiwi-ai-lab/ai-remote-computer
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            exe: ""
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            exe: ""
+          # GitHub-hosted arm64 macOS runners are rarely assigned, so aarch64-apple-darwin is
+          # cross-compiled on the Intel image: the Xcode command line tools there build and
+          # link arm64 binaries (an Intel Mac cannot run them, see the smoke test).
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            exe: ""
+          - target: aarch64-apple-darwin
+            os: macos-15-intel
+            exe: ""
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            exe: .exe
+    steps:
+      - name: Check out (SHA-256 repository)
+        # actions/checkout cannot fetch SHA-256 repositories; plain git can.
+        shell: bash
+        run: |
+          git init --object-format=sha256 -q
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' '${{ github.token }}' | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout --detach --quiet FETCH_HEAD
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # aws-lc-rs (IronRDP's TLS provider) needs a musl C compiler on Linux and NASM on Windows.
+      - name: Install musl-tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y musl-tools
+      - uses: ilammy/setup-nasm@v1
+        if: runner.os == 'Windows'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Determine the version
+        shell: bash
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1)"
+          fi
+          [[ "$version" =~ ^[0-9][0-9A-Za-z.-]*$ ]] || { echo "unsupported version '$version'" >&2; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build
+        run: cargo build --release --locked -p arc-cli --target ${{ matrix.target }}
+      - name: Smoke test
+        shell: bash
+        run: |
+          target="${{ matrix.target }}"
+          binary="target/$target/release/arc${{ matrix.exe }}"
+          if [[ "$RUNNER_OS" == macOS && "$target" == aarch64-* ]]; then
+            # An Intel Mac cannot execute an arm64 binary (Rosetta only runs x86_64 on Apple
+            # silicon), so the cross-built binary is only checked for its architecture.
+            [[ "$(lipo -archs "$binary")" == arm64 ]]
+          else
+            # Every other target is native on its runner, so no binfmt or Rosetta is involved.
+            "$binary" --version
+            [[ "$("$binary" --version)" == "arc $VERSION" ]]
+          fi
+      - name: Pack
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p stage
+          cp "target/${{ matrix.target }}/release/arc" stage/
+          cp README.md LICENSE-MIT LICENSE-APACHE stage/
+          # COPYFILE_DISABLE keeps macOS tar from adding ._* AppleDouble entries.
+          COPYFILE_DISABLE=1 tar -czf "arc-$VERSION-${{ matrix.target }}.tar.gz" -C stage arc README.md LICENSE-MIT LICENSE-APACHE
+      - name: Pack
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path stage | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\arc.exe" stage
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE stage
+          Compress-Archive -Path stage\* -DestinationPath "arc-$env:VERSION-${{ matrix.target }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arc-${{ matrix.target }}
+          path: arc-${{ env.VERSION }}-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: arc-*
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        run: |
+          cd dist
+          sha256sum arc-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish the release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/arc-*
+            dist/SHA256SUMS
+
+  image:
+    name: Container image
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out (SHA-256 repository)
+        # actions/checkout cannot fetch SHA-256 repositories; plain git can.
+        shell: bash
+        run: |
+          git init --object-format=sha256 -q
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' '${{ github.token }}' | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout --detach --quiet FETCH_HEAD
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+      - name: Determine the version
+        shell: bash
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1)"
+          fi
+          [[ "$version" =~ ^[0-9][0-9A-Za-z.-]*$ ]] || { echo "unsupported version '$version'" >&2; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: arc-*-unknown-linux-musl
+          path: artifacts
+          merge-multiple: true
+      - name: Unpack the Linux binaries
+        run: |
+          mkdir -p dist/linux-amd64 dist/linux-arm64
+          tar -xzf "artifacts/arc-$VERSION-x86_64-unknown-linux-musl.tar.gz" -C dist/linux-amd64 arc
+          tar -xzf "artifacts/arc-$VERSION-aarch64-unknown-linux-musl.tar.gz" -C dist/linux-arm64 arc
+      # The arm64 stage runs apt under emulation on the amd64 runner of a tag push.
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to ghcr.io
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          # The dry run loads a single-platform image: the image store of the runner's
+          # Docker 28 cannot hold a manifest list. A tag push builds both platforms at once.
+          platforms: ${{ github.event_name == 'push' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          push: ${{ github.event_name == 'push' }}
+          load: ${{ github.event_name != 'push' }}
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ github.event_name == 'push' && format('{0}:latest', env.IMAGE) || '' }}
+      - name: Build the arm64 image (dry run)
+        if: github.event_name != 'push'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}-arm64
+      - name: Smoke test (dry run)
+        if: github.event_name != 'push'
+        run: |
+          docker run --rm "$IMAGE:$VERSION" --version
+          # The arm64 image runs only where binfmt/QEMU emulation is registered; otherwise
+          # building it is the check.
+          if docker run --rm --platform linux/arm64 debian:bookworm-slim true 2>/dev/null; then
+            docker run --rm --platform linux/arm64 "$IMAGE:$VERSION-arm64" --version
+          else
+            echo "No arm64 emulation on this runner: the arm64 image was built but not run."
+          fi

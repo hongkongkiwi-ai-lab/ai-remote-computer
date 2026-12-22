@@ -48,8 +48,15 @@ jobs:
       matrix:
         # The Intel macOS image is a separate runner pool; the arm64 pool often queues for
         # 15 minutes or more without assigning a runner. arm64 macOS is covered by local runs.
-        os: [ubuntu-24.04, macos-15-intel, windows-2022]
+        # arm64 Linux is a free hosted runner for public repositories.
+        include:
+          - os: ubuntu-24.04
+          - os: ubuntu-24.04-arm
+          - os: macos-15-intel
+          - os: windows-2022
     runs-on: ${{ matrix.os }}
+    # Hosted arm64 runners can queue for a long time; fail instead of hanging.
+    timeout-minutes: 60
     steps:
       - name: Check out (SHA-256 repository)
         # actions/checkout cannot fetch SHA-256 repositories; plain git can.
@@ -85,7 +92,7 @@ jobs:
       - name: VNC fixture (Xvfb + x11vnc)
         run: |
           docker build -t arc-test-vnc tests/fixtures/vnc
-          docker run -d --rm --name arc-test-vnc -p 5901:5900 arc-test-vnc
+          docker run -d --rm --name arc-test-vnc -p 5901:5900 -p 5902:5902 arc-test-vnc
       - name: RDP fixture (xrdp)
         run: |
           docker build -t arc-test-rdp tests/fixtures/rdp
@@ -93,7 +100,7 @@ jobs:
       - name: Wait for the fixtures to listen
         run: |
           # Docker's port proxy accepts before the server does, so probe inside the containers.
-          for container_port in arc-test-vnc:5900 arc-test-rdp:3389; do
+          for container_port in arc-test-vnc:5900 arc-test-vnc:5902 arc-test-rdp:3389; do
             container=${container_port%%:*}
             port=${container_port##*:}
             for _ in $(seq 1 60); do
@@ -107,8 +114,19 @@ jobs:
         env:
           ARC_TEST_VNC: 127.0.0.1:5901
           ARC_TEST_VNC_PASSWORD: vncpass
+          # Port 5902 is the same desktop behind x11vnc -ssl (VeNCrypt).
+          ARC_TEST_VNC_TLS: 127.0.0.1:5902
       - name: Live RDP test
         run: cargo test -p arc-backend-rdp --test live_rdp -- --ignored --nocapture
         env:
           ARC_TEST_RDP: 127.0.0.1:3390
           ARC_TEST_RDP_PASSWORD: rdppass
+      - name: Live SSH test (throwaway sshd owned by the runner user)
+        # The script starts sshd on a loopback port with its own keys; nothing under ~/.ssh is read or written.
+        run: |
+          sudo mkdir -p /run/sshd
+          eval "$(crates/arc-ssh/scripts/live-sshd.sh up)"
+          status=0
+          cargo test -p arc-ssh --test live_ssh -- --ignored --nocapture || status=$?
+          crates/arc-ssh/scripts/live-sshd.sh down
+          exit "$status"

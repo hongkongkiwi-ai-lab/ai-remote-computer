@@ -1,0 +1,6 @@
+# Allowlist: the image needs only the prebuilt Linux binaries under dist/.
+*
+!Dockerfile
+!README.md
+!LICENSE-*
+!dist/
