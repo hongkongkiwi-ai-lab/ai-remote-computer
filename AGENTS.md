@@ -83,6 +83,9 @@ names), say so in the code and tests rather than reading the AGPL source.
 - Live tests are `#[ignore]` integration tests driven by `ARC_TEST_VNC` /
   `ARC_TEST_RDP` against the Docker fixtures in `tests/fixtures/`; CI runs them
   on Ubuntu. Run them when touching a backend.
+- CI runs on Ubuntu, Intel macOS (`macos-15-intel`; the arm64 hosted pool
+  often has no runner) and Windows. Run `cargo test --workspace` on an arm64
+  Mac yourself when touching platform code.
 - The MCP stdio smoke test is `crates/arc-cli/tests/mcp_stdio.rs`.
 
 ## Git

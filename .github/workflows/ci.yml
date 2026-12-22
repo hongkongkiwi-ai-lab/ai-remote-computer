@@ -46,7 +46,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-2022]
+        # The Intel macOS image is a separate runner pool; the arm64 pool often queues for
+        # 15 minutes or more without assigning a runner. arm64 macOS is covered by local runs.
+        os: [ubuntu-24.04, macos-15-intel, windows-2022]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out (SHA-256 repository)
