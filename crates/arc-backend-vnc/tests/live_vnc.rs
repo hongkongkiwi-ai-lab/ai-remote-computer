@@ -356,9 +356,14 @@ async fn live_vnc_tls_off_is_refused_by_the_tls_only_server() {
 #[ignore = "needs ARC_TEST_ARD_USER and ARC_TEST_ARD_PASSWORD; see the test documentation"]
 async fn live_macos_screen_sharing_shows_the_desktop() {
     let address = std::env::var("ARC_TEST_ARD").unwrap_or_else(|_| "127.0.0.1:5900".into());
-    let user = std::env::var("ARC_TEST_ARD_USER").expect("set ARC_TEST_ARD_USER");
-    let password = std::env::var("ARC_TEST_ARD_PASSWORD")
-        .expect("set ARC_TEST_ARD_PASSWORD; see the test documentation");
+    // Only a machine with an account to log in to can run this; elsewhere it skips.
+    let (Ok(user), Ok(password)) = (
+        std::env::var("ARC_TEST_ARD_USER"),
+        std::env::var("ARC_TEST_ARD_PASSWORD"),
+    ) else {
+        println!("skipped: set ARC_TEST_ARD_USER and ARC_TEST_ARD_PASSWORD");
+        return;
+    };
     let (host, port) = address
         .rsplit_once(':')
         .expect("ARC_TEST_ARD must be host:port");
