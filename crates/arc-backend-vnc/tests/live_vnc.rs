@@ -14,6 +14,10 @@
 //! certificate and the same password. Set `ARC_TEST_VNC_TLS=127.0.0.1:5902` to
 //! run the TLS tests against it; without it they skip. The plain server stays in
 //! `ARC_TEST_VNC`.
+//!
+//! A Mac with Screen Sharing on and "VNC viewers may control screen with
+//! password" switched off is covered by the `macos` test; it needs the macOS
+//! account's user name and password and sends no input.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -335,4 +339,55 @@ async fn live_vnc_tls_off_is_refused_by_the_tls_only_server() {
     println!("tls=off: {error}");
     assert!(matches!(error, Error::AuthFailed(_)), "{error}");
     assert!(error.to_string().contains("server offers"), "{error}");
+}
+
+/// macOS Screen Sharing with "VNC viewers may control screen with password"
+/// switched off offers only Apple's own security types; `arc` uses the
+/// Diffie-Hellman one (30) with the account's user name and password:
+///
+/// ```sh
+/// ARC_TEST_ARD=127.0.0.1:5900 ARC_TEST_ARD_USER=<macOS account> ARC_TEST_ARD_PASSWORD=<password> \
+///   cargo test -p arc-backend-vnc --test live_vnc macos -- --ignored --nocapture
+/// ```
+///
+/// The endpoint is somebody's real desktop, so the test sends no input: it
+/// connects, looks at the screen and closes the session.
+#[tokio::test]
+#[ignore = "needs ARC_TEST_ARD_USER and ARC_TEST_ARD_PASSWORD; see the test documentation"]
+async fn live_macos_screen_sharing_shows_the_desktop() {
+    let address = std::env::var("ARC_TEST_ARD").unwrap_or_else(|_| "127.0.0.1:5900".into());
+    let user = std::env::var("ARC_TEST_ARD_USER").expect("set ARC_TEST_ARD_USER");
+    let password = std::env::var("ARC_TEST_ARD_PASSWORD")
+        .expect("set ARC_TEST_ARD_PASSWORD; see the test documentation");
+    let (host, port) = address
+        .rsplit_once(':')
+        .expect("ARC_TEST_ARD must be host:port");
+    let mut endpoint = Endpoint::new(Protocol::Ard, host);
+    endpoint.port = Some(port.parse().expect("numeric port"));
+    endpoint.username = Some(user);
+    endpoint.password = Some(SecretString::new(password));
+
+    let (sessions, session) = live_session(endpoint, register).await;
+    let summary = session.summary();
+    println!(
+        "connected: {} ({}x{})",
+        summary.backend,
+        summary.frame.as_ref().unwrap().width,
+        summary.frame.as_ref().unwrap().height
+    );
+    // The handshake must be Apple's, not the VNC password's.
+    assert!(
+        summary
+            .backend
+            .contains("Apple Remote Desktop authentication"),
+        "{}",
+        summary.backend
+    );
+    let colours = desktop_colours(&session).await;
+    assert!(
+        colours >= 3,
+        "a desktop should be drawn, found {colours} sampled colours"
+    );
+
+    sessions.close(&session.id).await.unwrap();
 }

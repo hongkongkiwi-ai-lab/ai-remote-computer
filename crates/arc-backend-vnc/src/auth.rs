@@ -188,8 +188,9 @@ pub(crate) fn ard_credentials(
     username: &str,
     password: &str,
 ) -> Result<ArdCredentials> {
+    // 512-bit to 4096-bit groups; macOS Screen Sharing sends 4096-bit ones.
     const MIN_KEY_BYTES: usize = 64;
-    const MAX_KEY_BYTES: usize = 256;
+    const MAX_KEY_BYTES: usize = 512;
     if prime.len() < MIN_KEY_BYTES
         || prime.len() > MAX_KEY_BYTES
         || server_public.len() != prime.len()
@@ -496,5 +497,15 @@ mod tests {
         let prime = vec![0xffu8; 128];
         assert!(ard_credentials(2, &prime, &[0u8; 128], "a", "b").is_err());
         assert!(ard_credentials(2, &prime[..32], &[1u8; 32], "a", "b").is_err());
+    }
+
+    #[test]
+    fn ard_accepts_the_groups_macos_screen_sharing_sends() {
+        // A Mac with Screen Sharing on sends a 512-byte (4096-bit) group.
+        let prime = vec![0xffu8; 512];
+        let server_public = vec![0x03u8; 512];
+        let credentials = ard_credentials(2, &prime, &server_public, "alice", "s3cret").unwrap();
+        assert_eq!(credentials.client_public.len(), 512);
+        assert!(ard_credentials(2, &vec![0xffu8; 1024], &vec![3u8; 1024], "a", "b").is_err());
     }
 }
