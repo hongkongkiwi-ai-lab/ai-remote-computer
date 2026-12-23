@@ -70,10 +70,19 @@ jobs:
         shell: bash
         run: |
           status=0
-          ARC_TEST_ARD=127.0.0.1:5900 cargo test -p arc-backend-vnc --test live_vnc macos -- --ignored --nocapture || status=$?
+          ARC_TEST_ARD=127.0.0.1:5900 ARC_TEST_SHOT_DIR="$RUNNER_TEMP/arc-ard-shots" \
+            cargo test -p arc-backend-vnc --test live_vnc macos -- --ignored --nocapture || status=$?
           # The password was for this step only.
           echo "ARC_TEST_ARD_PASSWORD=" >> "$GITHUB_ENV"
           exit "$status"
+      - name: Last screenshot
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: live-macos-screen
+          path: ${{ runner.temp }}/arc-ard-shots
+          if-no-files-found: ignore
+          retention-days: 14
       - name: What the server logged
         if: always()
         shell: bash

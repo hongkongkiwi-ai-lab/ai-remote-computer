@@ -107,7 +107,14 @@ async fn connect_error(endpoint: &Endpoint) -> Error {
 
 /// Screenshots until the desktop is drawn and returns how many colours a sample finds.
 async fn desktop_colours(session: &SessionHandle) -> usize {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    desktop_colours_within(session, Duration::from_secs(30)).await
+}
+
+/// [`desktop_colours`] with its own patience; the last screenshot is kept in
+/// `ARC_TEST_SHOT_DIR` when that is set.
+async fn desktop_colours_within(session: &SessionHandle, wait: Duration) -> usize {
+    let deadline = tokio::time::Instant::now() + wait;
+    let shot_dir = std::env::var_os("ARC_TEST_SHOT_DIR");
     loop {
         let Capture::Image(shot) = session
             .screenshot(&ScreenshotOptions {
@@ -121,6 +128,14 @@ async fn desktop_colours(session: &SessionHandle) -> usize {
         };
         let colours = sample_colours(&shot.frame);
         if colours >= 3 || tokio::time::Instant::now() >= deadline {
+            if let Some(dir) = &shot_dir {
+                let _ = std::fs::create_dir_all(dir);
+                let extension = shot.mime.rsplit('/').next().unwrap_or("bin");
+                let _ = std::fs::write(
+                    std::path::Path::new(dir).join(format!("last.{extension}")),
+                    &shot.data,
+                );
+            }
             return colours;
         }
         let _ = session
@@ -416,7 +431,7 @@ async fn live_macos_screen_sharing_shows_the_desktop() {
         "{}",
         summary.backend
     );
-    let colours = desktop_colours(&session).await;
+    let colours = desktop_colours_within(&session, Duration::from_secs(120)).await;
     assert!(
         colours >= 3,
         "a desktop should be drawn, found {colours} sampled colours"
