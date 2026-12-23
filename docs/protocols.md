@@ -134,6 +134,14 @@ with `--id <ID> -s <server> --ws-bind 127.0.0.1 --ws-port <port> [-k <key>]
 must be the numeric RustDesk ID and the `server` option (`host:port`, the
 rendezvous server) is required; `key` is the server key.
 
+The sidecar is a Linux binary that makes every screenshot by writing the
+received stream to `/tmp/headless-<pid>-<n>.ivf` and running `ffmpeg` on it,
+a dependency `ldd` does not show: without `ffmpeg` on `PATH` a session
+connects and the first screenshot fails with `Frame decode failed: No such
+file or directory (os error 2)`. Its image has `ffmpeg`;
+`tests/fixtures/rustdesk/sidecar-docker.sh` runs the sidecar in that image
+for machines and runners that lack the binary or the program.
+
 | `arc` operation | Sidecar frames |
 |---|---|
 | connect | poll `{"type":"status"}` until `state == "connected"` (60 s at most), then take a screenshot |

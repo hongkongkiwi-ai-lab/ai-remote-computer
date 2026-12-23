@@ -10,10 +10,8 @@
 //! docker build -t arc-test-rustdesk tests/fixtures/rustdesk
 //! docker run -d --rm --name arc-test-rustdesk --network host -e ARC_RUSTDESK_KEY="$key" arc-test-rustdesk
 //! id=$(docker logs arc-test-rustdesk-hbbs 2>&1 | sed -n 's/.*update_pk \([0-9]*\) .*/\1/p' | tail -1)
-//! docker create --name arc-sidecar ghcr.io/hongkongkiwi-ai-lab/rustdesk-ai-remote:latest
-//! docker cp arc-sidecar:/opt/rd-mcp/headless-client ./headless-client && docker rm arc-sidecar && chmod +x headless-client
 //! ARC_TEST_RUSTDESK_ID="$id" ARC_TEST_RUSTDESK_PASSWORD=rustdeskpass ARC_TEST_RUSTDESK_SERVER=127.0.0.1:21116 \
-//!   ARC_TEST_RUSTDESK_KEY="$key" ARC_RUSTDESK_CLIENT="$PWD/headless-client" \
+//!   ARC_TEST_RUSTDESK_KEY="$key" ARC_RUSTDESK_CLIENT="$PWD/tests/fixtures/rustdesk/sidecar-docker.sh" \
 //!   cargo test -p arc-backend-rustdesk --test live_rustdesk -- --ignored --nocapture
 //! ```
 //!
@@ -22,9 +20,9 @@
 //! its permanent password, `ARC_TEST_RUSTDESK_SERVER` the rendezvous server as
 //! `host:port`, `ARC_TEST_RUSTDESK_KEY` the server's public key and
 //! `ARC_RUSTDESK_CLIENT` the sidecar executable. The sidecar is a Linux
-//! binary; on a Mac `ARC_RUSTDESK_CLIENT="$PWD/tests/fixtures/rustdesk/sidecar-docker.sh"`
-//! runs it in a container on the same network instead (cargo runs the test
-//! from the crate's directory, hence the absolute path).
+//! binary that makes each screenshot by running `ffmpeg`, so it runs in its
+//! image through `tests/fixtures/rustdesk/sidecar-docker.sh` everywhere; the
+//! path is absolute because cargo runs the test from the crate's directory.
 //!
 //! The endpoint shows a terminal on a blue root, 1280x800. The test waits for
 //! that desktop, types a command into the terminal and waits for the screen to

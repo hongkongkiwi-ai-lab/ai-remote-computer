@@ -56,15 +56,15 @@ jobs:
         run: |
           docker build -t arc-test-rustdesk tests/fixtures/rustdesk
           docker run -d --rm --name arc-test-rustdesk --network host -e ARC_RUSTDESK_KEY="$ARC_TEST_RUSTDESK_KEY" arc-test-rustdesk
-      - name: Extract the sidecar from the public image
-        # arc starts the sidecar next to itself, so it has to be a file on the runner.
+      - name: Sidecar in its image (tests/fixtures/rustdesk/sidecar-docker.sh)
+        # The sidecar makes each screenshot by running `ffmpeg`, which its image
+        # has and the runner does not, so it runs in its image here too. This
+        # also pulls the image, so the test does not spend its connect timeout
+        # on that.
         run: |
-          cid=$(docker create --platform linux/amd64 ghcr.io/hongkongkiwi-ai-lab/rustdesk-ai-remote:latest)
-          docker cp "$cid:/opt/rd-mcp/headless-client" "$RUNNER_TEMP/headless-client"
-          docker rm "$cid" >/dev/null
-          chmod +x "$RUNNER_TEMP/headless-client"
-          "$RUNNER_TEMP/headless-client" --version
-          echo "ARC_RUSTDESK_CLIENT=$RUNNER_TEMP/headless-client" >> "$GITHUB_ENV"
+          tests/fixtures/rustdesk/sidecar-docker.sh --version
+          tail -n 1 "${TMPDIR:-/tmp}/arc-rustdesk-sidecar.log"
+          echo "ARC_RUSTDESK_CLIENT=$GITHUB_WORKSPACE/tests/fixtures/rustdesk/sidecar-docker.sh" >> "$GITHUB_ENV"
       - name: Wait until the endpoint is registered
         run: |
           # The endpoint picks a numeric ID on first start and registers it with
@@ -96,9 +96,12 @@ jobs:
           path: ${{ runner.temp }}/arc-rustdesk-shots
           if-no-files-found: ignore
           retention-days: 14
-      - name: Rendezvous server and endpoint logs
+      - name: Rendezvous server, endpoint and sidecar logs
         if: failure()
         run: |
           docker logs arc-test-rustdesk-hbbs
           docker logs arc-test-rustdesk
           docker exec arc-test-rustdesk tail -n 60 /root/.local/share/logs/RustDesk/server/rustdesk_rCURRENT.log
+          # The sidecar wrapper keeps the sidecar's own log there.
+          sidecar_log="${TMPDIR:-/tmp}/arc-rustdesk-sidecar.log"
+          if [ -f "$sidecar_log" ]; then tail -n 60 "$sidecar_log"; fi
