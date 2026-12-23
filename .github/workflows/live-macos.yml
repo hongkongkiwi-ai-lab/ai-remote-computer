@@ -1,0 +1,75 @@
+name: Live macOS Screen Sharing
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/live-macos.yml
+      - crates/arc-backend-vnc/**
+
+permissions: contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep local sccache-style wrappers out of CI builds.
+  RUSTC_WRAPPER: ""
+
+jobs:
+  screen-sharing:
+    name: Screen Sharing with Apple's Diffie-Hellman authentication on the runner's own macOS
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - name: Check out (SHA-256 repository)
+        # actions/checkout cannot fetch SHA-256 repositories; plain git can.
+        shell: bash
+        run: |
+          git init --object-format=sha256 -q
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' '${{ github.token }}' | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout --detach --quiet FETCH_HEAD
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Turn on Screen Sharing and give the runner account a password
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The daemon is shipped disabled; launchd starts it once it is enabled.
+          sudo launchctl enable system/com.apple.screensharing
+          sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null \
+            || sudo launchctl kickstart system/com.apple.screensharing 2>/dev/null \
+            || true
+          for _ in $(seq 1 30); do
+            nc -z 127.0.0.1 5900 && break
+            sleep 2
+          done
+          if ! nc -z 127.0.0.1 5900; then
+            echo "Screen Sharing does not listen on 127.0.0.1:5900"
+            sudo lsof -nP -iTCP:5900 -sTCP:LISTEN || true
+            exit 1
+          fi
+          # The runner account has no password; Screen Sharing needs one.
+          password="Aa1!$(openssl rand -hex 12)"
+          echo "::add-mask::$password"
+          sudo dscl . -passwd /Users/runner "$password"
+          echo "ARC_TEST_ARD_USER=runner" >> "$GITHUB_ENV"
+          echo "ARC_TEST_ARD_PASSWORD=$password" >> "$GITHUB_ENV"
+      - name: What the Mac offers
+        shell: bash
+        run: cargo run -q -p arc-cli -- probe 127.0.0.1:5900
+      - name: Live macOS Screen Sharing test
+        shell: bash
+        run: |
+          status=0
+          ARC_TEST_ARD=127.0.0.1:5900 cargo test -p arc-backend-vnc --test live_vnc macos -- --ignored --nocapture || status=$?
+          # The password was for this step only.
+          echo "ARC_TEST_ARD_PASSWORD=" >> "$GITHUB_ENV"
+          exit "$status"
+      - name: What the server logged
+        if: always()
+        shell: bash
+        run: |
+          /usr/bin/log show --last 15m --style compact --info --predicate 'process == "screensharingd" OR (process == "opendirectoryd" AND eventMessage CONTAINS "auth")' \
+            | grep -i -E "auth|verified|password|group|privs|level" | tail -40 || true
