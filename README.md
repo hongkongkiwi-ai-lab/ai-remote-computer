@@ -42,10 +42,14 @@ Verified live:
 - **SSH**: against a throwaway sshd started by
   `crates/arc-ssh/scripts/live-sshd.sh` (public-key logon, one command, `scp`
   in both directions, a loopback port tunnel).
+- **RustDesk**: against the open-source RustDesk client in service mode on a
+  virtual display and the official rendezvous and relay servers
+  (`tests/fixtures/rustdesk`), through the `headless-client` sidecar
+  (`.github/workflows/live-rustdesk.yml`): the desktop appears, typing reaches
+  the terminal, and a wrong password ends as an authentication failure.
 
 Not yet verified against real targets:
 
-- **RustDesk**: only against a mock that speaks the sidecar protocol.
 - **macOS Screen Sharing** (ARD Diffie-Hellman authentication): against one
   Mac the handshake completes and the server verifies the password, but
   refuses the session at its authorization step; see issue #12. The `macos`
@@ -580,8 +584,7 @@ live tests on Ubuntu.
   (Diffie-Hellman key exchange).
 - RDP: graphics pipeline (MS-RDPEGFX) with an optional H.264 decoder.
 - Non-US keyboard layouts for the protocols that lack them.
-- Live verification against Windows (CredSSP/NLA), macOS Screen Sharing and a
-  real RustDesk target.
+- macOS Screen Sharing: the session after the logon (issue #12).
 - `arc-devices` TUI.
 
 ## License
