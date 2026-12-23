@@ -185,7 +185,7 @@ version = "0.1.0"
 dependencies = [
  "arc-core",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures-util",
  "getrandom 0.4.4",
  "image",
@@ -233,7 +233,7 @@ dependencies = [
  "arc-server",
  "arc-store",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "dirs",
  "rmcp",
@@ -297,7 +297,7 @@ dependencies = [
  "arc-store",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "rmcp",
  "schemars",
  "serde",
@@ -325,7 +325,7 @@ name = "arc-store"
 version = "0.1.0"
 dependencies = [
  "arc-core",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chacha20poly1305",
  "dirs",
  "getrandom 0.4.4",
