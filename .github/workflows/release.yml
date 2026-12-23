@@ -196,7 +196,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           # The dry run loads a single-platform image: the image store of the runner's
@@ -209,7 +209,7 @@ jobs:
             ${{ github.event_name == 'push' && format('{0}:latest', env.IMAGE) || '' }}
       - name: Build the arm64 image (dry run)
         if: github.event_name != 'push'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/arm64
