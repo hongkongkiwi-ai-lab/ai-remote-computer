@@ -1052,12 +1052,15 @@ async fn disconnect_releases_held_keys_and_buttons() {
         .await
         .unwrap();
     backend.disconnect().await;
+    // The button and the key are released in separate messages; wait for both.
     wait_until(|| {
         server.log()[before..].contains(&Logged::Pointer {
             mask: 0,
             x: 1,
             y: 1,
-        })
+        }) && server.log()[before..]
+            .iter()
+            .any(|e| matches!(e, Logged::Key { down: false, .. }))
     })
     .await;
     let log = server.log()[before..].to_vec();
