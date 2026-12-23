@@ -68,8 +68,12 @@ to `Super_L`/`Super_R` (Command on macOS).
 `forward` mouse buttons are not supported; the other buttons map to pointer
 buttons 1 to 3 and wheel notches to the wheel buttons.
 
-Verified live against Xvfb + x11vnc only; the ARD authentication has not been
-run against a Mac.
+Verified live against Xvfb + x11vnc. The ARD Diffie-Hellman authentication
+was run against a Mac with Screen Sharing on: the handshake completes with the
+4096-bit group that current macOS sends, and the server verifies the password,
+but refuses the session at its authorization step (issue #12). The `macos`
+live test in `crates/arc-backend-vnc/tests/live_vnc.rs` turns green once that
+is solved; it sends no input.
 
 ## RDP (`rdp`)
 
@@ -113,10 +117,13 @@ H.264 decoder is needed.
 Not implemented: drive, printer, audio, smart card, RemoteApp, gateway
 transports, RemoteFX/H.264.
 
-Verified live against xrdp 0.10 only, which negotiates TLS security and has no
-NLA; CredSSP and the logon error a Windows server sends after a wrong password
-are unverified. After a wrong password xrdp itself shows an error dialog and
-keeps the session up, which `arc` cannot tell from a successful logon.
+Verified live against xrdp 0.10 (TLS security) and against Windows Server
+2022 with Network Level Authentication on a hosted Windows runner
+(`.github/workflows/live-windows.yml`, `ARC_TEST_RDP_EXPECT=nla`): the server
+requires CredSSP, a wrong password comes back as an authentication failure
+from CredSSP, and typing and the clipboard reach the session. On xrdp a wrong
+password shows an error dialog and keeps the session up, which `arc` cannot
+tell from a successful logon.
 
 ## RustDesk (`rustdesk`)
 

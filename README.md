@@ -32,10 +32,13 @@ Verified live:
 
 - **VNC** (and the RFB client shared with Screen Sharing): against Xvfb +
   x11vnc (`tests/fixtures/vnc`) and against an in-process RFB mock.
-- **RDP**: against xrdp 0.10 (`tests/fixtures/rdp`). xrdp negotiates TLS
-  security only, so that path is what is verified; CredSSP/NLA is not. xrdp 0.9
-  and older answer the licensing step with a placeholder certificate that
-  IronRDP refuses; use xrdp 0.10 or newer.
+- **RDP**: against xrdp 0.10 (`tests/fixtures/rdp`, TLS security) and against
+  Windows Server 2022 with Network Level Authentication, on a hosted Windows
+  runner (`.github/workflows/live-windows.yml`): the server insists on
+  CredSSP, a session opens, typing and the clipboard reach it, and a wrong
+  password ends as an authentication failure. xrdp 0.9 and older answer the
+  licensing step with a placeholder certificate that IronRDP refuses; use
+  xrdp 0.10 or newer.
 - **SSH**: against a throwaway sshd started by
   `crates/arc-ssh/scripts/live-sshd.sh` (public-key logon, one command, `scp`
   in both directions, a loopback port tunnel).
@@ -43,8 +46,10 @@ Verified live:
 Not yet verified against real targets:
 
 - **RustDesk**: only against a mock that speaks the sidecar protocol.
-- **macOS Screen Sharing** (ARD Diffie-Hellman authentication) and **Windows
-  RDP with CredSSP/NLA**.
+- **macOS Screen Sharing** (ARD Diffie-Hellman authentication): against one
+  Mac the handshake completes and the server verifies the password, but
+  refuses the session at its authorization step; see issue #12. The `macos`
+  live test is in place and sends no input.
 
 See [Testing](#testing) and [Roadmap](#roadmap).
 

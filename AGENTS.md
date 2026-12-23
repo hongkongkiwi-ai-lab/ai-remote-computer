@@ -155,12 +155,16 @@ Facts that follow from the code, easy to get wrong:
   Server tests in `arc-server/src/{app,rest}.rs` use a fake backend and a
   fixed OCR engine; `arc-ssh` unit tests use fake `ssh`/`scp` scripts.
 - Live tests are `#[ignore]` integration tests: `live_vnc` (`ARC_TEST_VNC`,
-  `ARC_TEST_VNC_PASSWORD`) and `live_rdp` (`ARC_TEST_RDP`,
-  `ARC_TEST_RDP_PASSWORD`) against the Docker fixtures in `tests/fixtures/`,
+  `ARC_TEST_VNC_PASSWORD`, `ARC_TEST_VNC_TLS`; the `macos` test needs
+  `ARC_TEST_ARD_USER` and `ARC_TEST_ARD_PASSWORD` and skips without them) and
+  `live_rdp` (`ARC_TEST_RDP`, `ARC_TEST_RDP_PASSWORD`; `ARC_TEST_RDP_EXPECT=nla`
+  on Windows) against the Docker fixtures in `tests/fixtures/`,
   and `arc-ssh`'s `live_ssh` against the throwaway sshd of
   `crates/arc-ssh/scripts/live-sshd.sh` (`eval "$(... up)"`, then
   `cargo test -p arc-ssh -- --include-ignored`, then `... down`). CI runs all
-  three on Ubuntu. Run them when touching a backend. Nothing under `~/.ssh`
+  three on Ubuntu, and `live-windows.yml` runs the RDP test over CredSSP
+  against a hosted Windows runner with Remote Desktop and NLA switched on.
+  Run them when touching a backend. Nothing under `~/.ssh`
   is read or written: the script generates its own key and `known_hosts`.
 - The keychain round trip is macOS-only and ignored: `cargo test -p arc-store
   keychain -- --ignored` (it writes and removes the real keychain item).
