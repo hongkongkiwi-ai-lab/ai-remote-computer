@@ -51,11 +51,17 @@ jobs:
             sudo lsof -nP -iTCP:5900 -sTCP:LISTEN || true
             exit 1
           fi
-          # The runner account has no password; Screen Sharing needs one.
+          # The runner account has no password, and dscl refuses to give it one on
+          # this image (eDSAuthFailed); a fresh account with a password works.
+          user=arc-test
           password="Aa1!$(openssl rand -hex 12)"
           echo "::add-mask::$password"
-          sudo dscl . -passwd /Users/runner "$password"
-          echo "ARC_TEST_ARD_USER=runner" >> "$GITHUB_ENV"
+          sudo sysadminctl -addUser "$user" -fullName "Arc test" -password "$password"
+          # Screen Sharing admits the users of its access group.
+          sudo dseditgroup -o edit -a "$user" -t user com.apple.access_screensharing \
+            || sudo dscl . -append /Groups/com.apple.access_screensharing GroupMembership "$user"
+          id "$user"
+          echo "ARC_TEST_ARD_USER=$user" >> "$GITHUB_ENV"
           echo "ARC_TEST_ARD_PASSWORD=$password" >> "$GITHUB_ENV"
       - name: What the Mac offers
         shell: bash
