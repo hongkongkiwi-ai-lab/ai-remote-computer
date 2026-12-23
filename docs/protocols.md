@@ -144,7 +144,7 @@ for machines and runners that lack the binary or the program.
 
 | `arc` operation | Sidecar frames |
 |---|---|
-| connect | poll `{"type":"status"}` until `state == "connected"` (60 s at most), then take a screenshot |
+| connect | poll `{"type":"status"}` until `state == "connected"` (60 s at most), then take a screenshot, asking again every 200 ms while the sidecar answers `No frame yet` |
 | screenshot | `{"type":"screenshot","max_width":0,"format":"png"}` |
 | displays | `{"type":"screensize"}` |
 | move | `mousemove` with `x`, `y` |
@@ -161,6 +161,14 @@ button and wheel event, so the backend sends the position of the last
 `arc` prints for a key, in lower case (`enter`, `ctrl`, `l`); the sidecar
 answers `ok` to any name, and only those three have been checked against a
 live target.
+
+The sidecar reports `connected` before the peer sent its first frame, which
+takes a few hundred milliseconds more, and until then answers a screenshot
+with
+`{"type":"error","message":"Frame decode failed: No frame yet"}`. `arc` treats
+that as not ready rather than failed: connecting asks again within its 60 s
+and a screenshot within the caller's wait, and only then reports a timeout.
+After the first frame the answer does not come back, not on a static screen.
 
 There is no push channel, so every screenshot is a fresh request and the frame
 generation changes only then. Clipboard access is not supported through the

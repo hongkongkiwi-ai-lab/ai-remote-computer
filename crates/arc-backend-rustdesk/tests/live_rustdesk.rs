@@ -60,16 +60,22 @@ fn sample_colours(frame: &Frame) -> usize {
         .len()
 }
 
-/// Sampled pixels of the terminal with all three channels below 128: its
-/// text. A blinking cursor is a few dozen.
-fn text_pixels(frame: &Frame) -> usize {
-    TERMINAL_X
-        .clone()
-        .step_by(2)
-        .flat_map(|x| TERMINAL_Y.clone().step_by(2).map(move |y| (x, y)))
-        .filter_map(|(x, y)| frame.pixel(x, y))
-        .filter(|p| p[..3].iter().all(|c| *c < 128))
-        .count()
+/// Lines of text in the terminal: runs of consecutive rows with a dark pixel
+/// on the white background. The cursor sits on the prompt's line, so it adds
+/// none; a typed command, its output and the new prompt make three.
+fn text_lines(frame: &Frame) -> usize {
+    let mut lines = 0;
+    let mut dark_row = false;
+    for y in TERMINAL_Y.clone() {
+        let dark = TERMINAL_X.clone().any(|x| {
+            frame
+                .pixel(x, y)
+                .is_some_and(|p| p[..3].iter().all(|c| *c < 128))
+        });
+        lines += usize::from(dark && !dark_row);
+        dark_row = dark;
+    }
+    lines
 }
 
 fn env(name: &str) -> String {
@@ -129,12 +135,13 @@ async fn wait_for_desktop(session: &SessionHandle) -> Frame {
     }
 }
 
-/// Sends `commands` and returns the first frame that differs from `before`
-/// in more than 0.01% of its pixels.
-async fn send_and_expect_change(
+/// Sends `commands` and returns the first screenshot for which `done` holds.
+/// The sidecar shows the frame it decoded last, so the first frames after an
+/// input can show its effect only partly.
+async fn send_and_wait(
     session: &SessionHandle,
-    before: &Frame,
     commands: &[Command],
+    done: impl Fn(&Frame) -> bool,
 ) -> Frame {
     session
         .input(
@@ -148,20 +155,9 @@ async fn send_and_expect_change(
         .expect("send input");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let after = session.fresh_frame().await.unwrap();
-        let diff = arc_core::image::diff(before, &after);
-        if diff.changed_ratio > 0.0001 || tokio::time::Instant::now() >= deadline {
-            println!(
-                "after the commands: {:.2}% of the pixels changed, bounds {:?}",
-                diff.changed_ratio * 100.0,
-                diff.bounds
-            );
-            assert!(
-                diff.changed_ratio > 0.0001,
-                "the commands should change the screen: {:?}",
-                diff.bounds
-            );
-            return after;
+        let frame = session.fresh_frame().await.unwrap();
+        if done(&frame) || tokio::time::Instant::now() >= deadline {
+            return frame;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -231,10 +227,10 @@ async fn live_rustdesk_shows_the_desktop_and_accepts_typing() {
     assert_eq!((shot.width, shot.height), (640, 400));
     save_shot(&desktop, "desktop");
 
-    // The command line, its output and the new prompt add text to the terminal.
-    let typed = send_and_expect_change(
+    // The command line, its output and the new prompt add two lines of text.
+    let before = text_lines(&desktop);
+    let typed = send_and_wait(
         &session,
-        &desktop,
         &[
             Command::Click {
                 x: Some(300),
@@ -246,30 +242,41 @@ async fn live_rustdesk_shows_the_desktop_and_accepts_typing() {
                 text: "echo arc-rustdesk-live-42\n".into(),
             },
         ],
+        |frame| text_lines(frame) >= before + 2,
     )
     .await;
-    let (before, after) = (text_pixels(&desktop), text_pixels(&typed));
-    println!("text pixels: {before} before typing, {after} after");
+    let after = text_lines(&typed);
+    let diff = arc_core::image::diff(&desktop, &typed);
+    println!(
+        "after typing: {:.2}% of the pixels changed, bounds {:?}; lines of text {before} -> {after}",
+        diff.changed_ratio * 100.0,
+        diff.bounds
+    );
     assert!(
-        after > before + 60,
-        "the typed command and its output should add text to the terminal"
+        diff.changed_ratio > 0.0001,
+        "typing should change the screen: {:?}",
+        diff.bounds
+    );
+    assert!(
+        after >= before + 2,
+        "the typed command, its output and the new prompt should add two lines of text"
     );
     save_shot(&typed, "typed");
 
     // Named keys go through key down/up events: Ctrl+L clears the terminal.
-    let cleared = send_and_expect_change(
+    let cleared = send_and_wait(
         &session,
-        &typed,
         &[Command::Hotkey {
             keys: vec!["ctrl".parse().unwrap(), "l".parse().unwrap()],
         }],
+        |frame| text_lines(frame) == 1,
     )
     .await;
-    let text = text_pixels(&cleared);
-    println!("text pixels after Ctrl+L: {text}");
+    let lines = text_lines(&cleared);
+    println!("after Ctrl+L: lines of text {lines}");
     assert!(
-        text * 2 < after,
-        "Ctrl+L should clear the terminal: {text} text pixels after, {after} before"
+        lines == 1,
+        "Ctrl+L should clear the terminal down to the prompt: {lines} lines of text left, {after} before"
     );
     save_shot(&cleared, "cleared");
 

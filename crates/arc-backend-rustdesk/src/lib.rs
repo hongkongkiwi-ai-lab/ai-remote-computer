@@ -35,8 +35,13 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-/// How long the sidecar gets to reach the `connected` state (relay handshakes are slow).
+/// How long the sidecar gets to reach the `connected` state and show a frame
+/// (relay handshakes are slow).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often to ask again for a screenshot the sidecar has no frame for yet.
+const NO_FRAME_POLL: Duration = Duration::from_millis(200);
+/// What the sidecar answers a screenshot with before the peer sent a frame.
+const NO_FRAME_YET: &str = "No frame yet";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Interval between `status` polls while watching for a drop.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -192,6 +197,20 @@ impl RustdeskBackend {
         Ok(frame)
     }
 
+    /// Takes a screenshot, asking again while the sidecar has no frame yet: it
+    /// reports `connected` before the peer sent its first frame.
+    async fn capture_until(&self, deadline: tokio::time::Instant) -> Result<Frame> {
+        loop {
+            let attempt = self.capture().await;
+            let waiting =
+                matches!(&attempt, Err(Error::Timeout(reason)) if reason.contains(NO_FRAME_YET));
+            if !waiting || tokio::time::Instant::now() >= deadline {
+                return attempt;
+            }
+            tokio::time::sleep(NO_FRAME_POLL).await;
+        }
+    }
+
     fn generation(&self) -> u64 {
         self.state
             .frame
@@ -225,14 +244,15 @@ impl RustdeskBackend {
             .to_string();
         if message.contains("No active session") {
             Error::ConnectionClosed(message)
+        } else if message.contains(NO_FRAME_YET) {
+            Error::Timeout(format!("headless-client: {message}"))
         } else {
             Error::Backend(format!("headless-client: {message}"))
         }
     }
 
     /// Waits until the sidecar reports `connected`, or fails when the session ends first.
-    async fn wait_connected(&self) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+    async fn wait_connected(&self, deadline: tokio::time::Instant) -> Result<()> {
         loop {
             let status = self.status().await?;
             let state = status["state"].as_str().unwrap_or_default();
@@ -501,8 +521,9 @@ impl SessionBackend for RustdeskBackend {
             .map_err(|_| Error::Backend("error lock poisoned".into()))? = None;
         let sidecar = self.spawn_sidecar().await?;
         *self.state.sidecar.lock().await = Some(sidecar);
-        self.wait_connected().await?;
-        self.capture().await?;
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        self.wait_connected(deadline).await?;
+        self.capture_until(deadline).await?;
         *self
             .state
             .watcher
@@ -543,11 +564,12 @@ impl SessionBackend for RustdeskBackend {
             .and_then(|frame| frame.as_deref().cloned())
     }
 
-    async fn refresh(&self, _: Duration) -> Result<Frame> {
+    async fn refresh(&self, timeout: Duration) -> Result<Frame> {
         if self.last_error().is_some() {
             return Err(Error::NotConnected("disconnected".into()));
         }
-        self.capture().await
+        self.capture_until(tokio::time::Instant::now() + timeout)
+            .await
     }
 
     async fn displays(&self) -> Result<Vec<DisplayInfo>> {
@@ -663,8 +685,11 @@ mod tests {
     /// A 1x1 opaque PNG.
     const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
+    /// A mock that answers `status` with `status` and the first `no_frame`
+    /// screenshots with the sidecar's `No frame yet`.
     async fn mock_sidecar(
         status: Value,
+        mut no_frame: usize,
     ) -> (
         std::net::SocketAddr,
         tokio::sync::mpsc::UnboundedReceiver<Value>,
@@ -695,6 +720,10 @@ mod tests {
                 let _ = tx.send(request.clone());
                 let reply = match request["type"].as_str().unwrap_or_default() {
                     "status" => status.clone(),
+                    "screenshot" if no_frame > 0 => {
+                        no_frame -= 1;
+                        json!({"type": "error", "message": "Frame decode failed: No frame yet"})
+                    }
                     "screenshot" => {
                         json!({"type": "screenshot", "format": "png", "width": 1, "height": 1, "age_ms": 0, "data": PNG_1X1})
                     }
@@ -738,9 +767,10 @@ mod tests {
 
     #[tokio::test]
     async fn request_reply_and_input_translation() {
-        let (addr, mut requests) = mock_sidecar(json!({
-            "type": "status", "state": "connected", "screen": [640, 480]
-        }))
+        let (addr, mut requests) = mock_sidecar(
+            json!({"type": "status", "state": "connected", "screen": [640, 480]}),
+            0,
+        )
         .await;
         let backend = backend(addr);
         let (stream, _) = connect_async(format!("ws://{addr}")).await.unwrap();
@@ -823,9 +853,10 @@ mod tests {
         Command::new("sleep").arg("30").spawn().unwrap()
     }
 
-    /// A backend whose sidecar socket answers `status` with `status`.
-    async fn backend_with_status(status: Value) -> RustdeskBackend {
-        let (addr, _requests) = mock_sidecar(status).await;
+    /// A backend whose sidecar socket answers `status` with `status` and the
+    /// first `no_frame` screenshots with `No frame yet`.
+    async fn backend_with_status(status: Value, no_frame: usize) -> RustdeskBackend {
+        let (addr, _requests) = mock_sidecar(status, no_frame).await;
         let backend = backend(addr);
         let (stream, _) = connect_async(format!("ws://{addr}")).await.unwrap();
         *backend.state.sidecar.lock().await = Some(Sidecar {
@@ -835,30 +866,71 @@ mod tests {
         backend
     }
 
+    fn connect_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + CONNECT_TIMEOUT
+    }
+
+    #[tokio::test]
+    async fn asks_again_while_the_sidecar_has_no_frame_yet() {
+        // The sidecar reports `connected` before the peer sent its first frame.
+        let backend = backend_with_status(json!({"type": "status", "state": "connected"}), 2).await;
+        let frame = backend
+            .capture_until(tokio::time::Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!((frame.width, frame.height), (1, 1));
+        // Past the deadline the sidecar's answer is the error.
+        let backend =
+            backend_with_status(json!({"type": "status", "state": "connected"}), usize::MAX).await;
+        let error = backend
+            .capture_until(tokio::time::Instant::now())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, Error::Timeout(ref reason) if reason.contains("No frame yet")),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn refused_login_is_auth_failed_and_an_ended_session_says_why() {
         // After a refused login the sidecar stays in `awaiting_accept` and only
         // `login_error` tells; a failed connection reports `disconnect_reason`.
-        let backend = backend_with_status(json!({
-            "type": "status",
-            "state": "awaiting_accept",
-            "login_error": "Wrong Password",
-            "target_id": "123456789",
-        }))
+        let backend = backend_with_status(
+            json!({
+                "type": "status",
+                "state": "awaiting_accept",
+                "login_error": "Wrong Password",
+                "target_id": "123456789",
+            }),
+            0,
+        )
         .await;
-        let err = backend.wait_connected().await.err().unwrap();
+        let err = backend
+            .wait_connected(connect_deadline())
+            .await
+            .err()
+            .unwrap();
         assert!(
             matches!(err, Error::AuthFailed(ref reason) if reason == "Wrong Password"),
             "{err}"
         );
 
-        let backend = backend_with_status(json!({
-            "type": "status",
-            "state": "disconnected",
-            "disconnect_reason": "Connection failed: Key mismatch",
-        }))
+        let backend = backend_with_status(
+            json!({
+                "type": "status",
+                "state": "disconnected",
+                "disconnect_reason": "Connection failed: Key mismatch",
+            }),
+            0,
+        )
         .await;
-        let err = backend.wait_connected().await.err().unwrap();
+        let err = backend
+            .wait_connected(connect_deadline())
+            .await
+            .err()
+            .unwrap();
         assert!(
             matches!(err, Error::ConnectionClosed(ref reason) if reason == "Connection failed: Key mismatch"),
             "{err}"
