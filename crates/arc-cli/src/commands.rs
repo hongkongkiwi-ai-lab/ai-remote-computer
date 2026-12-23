@@ -449,14 +449,29 @@ fn security_name(kind: u8) -> &'static str {
     }
 }
 
+/// Selected protocol of an X.224 negotiation response (MS-RDPBCGR 2.2.1.2).
 fn rdp_protocol_name(selected: u32) -> &'static str {
     match selected {
         0 => "standard RDP security (no TLS)",
         1 => "TLS",
         2 => "CredSSP / NLA",
-        4 => "CredSSP / NLA with early user authorization",
-        8 => "RDSTLS",
+        4 => "RDSTLS",
+        8 => "CredSSP / NLA with early user authorization",
         _ => "unknown",
+    }
+}
+
+/// Why an X.224 negotiation failure refused the requested protocols
+/// (MS-RDPBCGR 2.2.1.2, `RDP_NEG_FAILURE`).
+fn rdp_negotiation_failure(code: u32) -> &'static str {
+    match code {
+        1 => "the server requires TLS",
+        2 => "the server does not allow TLS",
+        3 => "the server has no certificate for TLS",
+        4 => "inconsistent negotiation flags",
+        5 => "the server requires CredSSP / NLA",
+        6 => "the server requires TLS with CredSSP / NLA",
+        _ => "unknown failure code",
     }
 }
 
@@ -516,7 +531,8 @@ async fn probe_rdp(address: SocketAddr) -> Result<(), String> {
     let negotiation_type = reply[11];
     let selected = u32::from_le_bytes([reply[15], reply[16], reply[17], reply[18]]);
     match negotiation_type {
-        2 | 3 => {
+        // RDP_NEG_RSP: the server picked one of the requested protocols.
+        2 => {
             println!(
                 "{address}: RDP server, selected protocol {selected} ({})",
                 rdp_protocol_name(selected)
@@ -526,14 +542,14 @@ async fn probe_rdp(address: SocketAddr) -> Result<(), String> {
             );
             Ok(())
         }
-        _ => {
-            let failure = if negotiation_type == 1 {
-                "the server refused the requested protocols"
-            } else {
-                "unknown negotiation response"
-            };
-            Err(format!("{address}: RDP server, {failure} ({reply:02x?})"))
-        }
+        // RDP_NEG_FAILURE: `selected` is a failure code, not a protocol.
+        3 => Err(format!(
+            "{address}: RDP server, refuses the requested protocols: {} ({reply:02x?})",
+            rdp_negotiation_failure(selected)
+        )),
+        _ => Err(format!(
+            "{address}: RDP server, unknown negotiation response type {negotiation_type} ({reply:02x?})"
+        )),
     }
 }
 

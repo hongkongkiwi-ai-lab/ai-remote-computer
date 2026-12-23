@@ -46,14 +46,18 @@ jobs:
           # SecurityLayer = 2 is TLS, the transport CredSSP runs over.
           Set-ItemProperty -Path $tcp -Name SecurityLayer -Value 2
           Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+          # A (re)start makes the listener read the settings and create the certificate it presents.
           Set-Service TermService -StartupType Automatic
-          Start-Service TermService
-          Get-ItemProperty -Path $tcp | Select-Object UserAuthentication, SecurityLayer, SSLCertificateSHA1Hash | Format-List
+          if ((Get-Service TermService).Status -eq 'Running') { Restart-Service TermService -Force } else { Start-Service TermService }
+          $listener = Get-ItemProperty -Path $tcp
+          "Network level authentication required: $($listener.UserAuthentication), security layer: $($listener.SecurityLayer)"
       - name: Create the test user and a Startup shortcut for Notepad
         shell: powershell
         run: |
           # Upper case, digit, lower case and a symbol: the classes the password policy asks for.
           $password = 'A1!' + [guid]::NewGuid().ToString('N')
+          # Every later step prints its environment, so the password has to be masked from here on.
+          Write-Host "::add-mask::$password"
           New-LocalUser -Name 'arc-test' -Password (ConvertTo-SecureString $password -AsPlainText -Force) -PasswordNeverExpires -AccountNeverExpires -Description 'Throwaway account for the live RDP test'
           Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'arc-test'
           # The new session opens a maximized Notepad: a white window the test clicks into.
@@ -66,6 +70,7 @@ jobs:
       - name: Wait for the RDP listener on 127.0.0.1:3389
         shell: powershell
         run: |
+          $tcp = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
           $deadline = (Get-Date).AddSeconds(90)
           $listening = $false
           while (-not $listening -and (Get-Date) -lt $deadline) {
@@ -73,7 +78,10 @@ jobs:
             try { $client.Connect('127.0.0.1', 3389); $listening = $true } catch { Start-Sleep -Seconds 2 } finally { $client.Close() }
           }
           if (-not $listening) { throw 'Remote Desktop did not start listening on 127.0.0.1:3389' }
-          'Remote Desktop listens on 127.0.0.1:3389'
+          # TLS needs the listener certificate; the service writes its thumbprint once it has made one.
+          $deadline = (Get-Date).AddSeconds(60)
+          while (-not (Get-ItemProperty -Path $tcp).SSLCertificateSHA1Hash -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+          "Remote Desktop listens on 127.0.0.1:3389, listener certificate: $((Get-ItemProperty -Path $tcp).SSLCertificateSHA1Hash)"
       - name: Live RDP test over CredSSP
         shell: bash
         env:

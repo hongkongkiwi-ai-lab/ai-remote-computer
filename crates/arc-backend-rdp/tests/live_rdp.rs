@@ -111,9 +111,13 @@ async fn type_and_expect_change(session: &SessionHandle, text: &str) {
 /// `requestedProtocols` of the X.224 connection request (MS-RDPBCGR 2.2.1.1).
 const PROTOCOL_SSL: u32 = 0x1;
 const PROTOCOL_HYBRID: u32 = 0x2;
-const PROTOCOL_HYBRID_EX: u32 = 0x4;
-/// What a server that requires CredSSP answers a client that did not offer it.
-const HYBRID_REQUIRED_BY_SERVER: u32 = 0x125d;
+const PROTOCOL_HYBRID_EX: u32 = 0x8;
+/// Message type of the negotiation structure in an X.224 connection confirm.
+const TYPE_RDP_NEG_RSP: u8 = 2;
+const TYPE_RDP_NEG_FAILURE: u8 = 3;
+/// The failure code a server that requires CredSSP answers a client that did
+/// not offer it (MS-RDPBCGR 2.2.5.2.1).
+const HYBRID_REQUIRED_BY_SERVER: u32 = 5;
 
 /// Sends the X.224 connection request every RDP client starts with, offering
 /// `requested`, and returns the protocol the server selected or the failure
@@ -125,7 +129,7 @@ async fn negotiate(address: &str, requested: u32) -> Result<u32, u32> {
         0, 0, 0, 0,
     ];
     request[15..].copy_from_slice(&requested.to_le_bytes());
-    let (code, kind) = tokio::time::timeout(Duration::from_secs(5), async {
+    let reply = tokio::time::timeout(Duration::from_secs(5), async {
         let mut stream = tokio::net::TcpStream::connect(address)
             .await
             .expect("the RDP port accepts");
@@ -138,43 +142,86 @@ async fn negotiate(address: &str, requested: u32) -> Result<u32, u32> {
             .read_exact(&mut reply)
             .await
             .expect("the X.224 response");
-        (
-            u32::from_le_bytes([reply[15], reply[16], reply[17], reply[18]]),
-            reply[11],
-        )
+        reply
     })
     .await
     .expect("the server answers the X.224 request");
-    match kind {
-        2 | 3 => Ok(code),
-        1 => Err(code),
-        other => panic!("unexpected RDP negotiation response type {other}"),
+    let code = u32::from_le_bytes([reply[15], reply[16], reply[17], reply[18]]);
+    match reply[11] {
+        TYPE_RDP_NEG_RSP => {
+            println!("negotiation: offered {requested:#x}, server selected protocol {code}");
+            Ok(code)
+        }
+        TYPE_RDP_NEG_FAILURE => {
+            println!("negotiation: offered {requested:#x}, server answered failure code {code}");
+            Err(code)
+        }
+        other => panic!("unexpected negotiation message type {other}: {reply:02x?}"),
     }
 }
 
 /// An NLA server picks CredSSP for a client that offers it and refuses one that
 /// offers TLS only, so the session that follows cannot be a TLS-only one.
-async fn assert_server_requires_nla(address: &str) {
-    let selected = negotiate(address, PROTOCOL_SSL | PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX)
-        .await
-        .unwrap_or_else(|code| {
-            panic!(
-                "the server refused TLS | CredSSP | CredSSP early user authorization: {code:#06x}"
-            )
-        });
-    println!("negotiation: the server selected protocol {selected} (2 is CredSSP / NLA)");
-    assert!(
-        selected == PROTOCOL_HYBRID || selected == PROTOCOL_HYBRID_EX,
-        "an NLA server selects CredSSP, not protocol {selected}"
-    );
-    let refusal = negotiate(address, PROTOCOL_SSL)
-        .await
-        .expect_err("an NLA server refuses a TLS-only client");
-    println!("negotiation: a TLS-only client is refused with {refusal:#06x}");
-    assert_eq!(
-        refusal, HYBRID_REQUIRED_BY_SERVER,
-        "the server must require NLA"
-    );
+async fn nla_server_requires_nla(address: &str) -> Result<(), String> {
+    let offered = PROTOCOL_SSL | PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX;
+    match negotiate(address, offered).await {
+        Ok(PROTOCOL_HYBRID) | Ok(PROTOCOL_HYBRID_EX) => {}
+        Ok(selected) => {
+            return Err(format!(
+                "a client offering TLS, CredSSP and CredSSP with early user authorization got protocol {selected}, which is not CredSSP"
+            ));
+        }
+        Err(code) => {
+            return Err(format!(
+                "a client offering TLS, CredSSP and CredSSP with early user authorization was refused with failure code {code}"
+            ));
+        }
+    }
+    match negotiate(address, PROTOCOL_SSL).await {
+        Err(HYBRID_REQUIRED_BY_SERVER) => Ok(()),
+        Err(code) => Err(format!(
+            "a TLS-only client was refused with failure code {code}, not {HYBRID_REQUIRED_BY_SERVER} (CredSSP required)"
+        )),
+        Ok(selected) => Err(format!(
+            "a TLS-only client got protocol {selected}: the server does not require NLA"
+        )),
+    }
+}
+
+/// With NLA, CredSSP checks the password before any session exists, so a wrong
+/// one must end the attempt as an authentication failure.
+async fn nla_wrong_password_is_auth_failed(endpoint: &Endpoint) -> Result<(), String> {
+    let mut wrong = endpoint.clone();
+    wrong.password = Some(SecretString::new("not-the-password"));
+    let backend = RdpFactory.create(&wrong).await.expect("an RDP backend");
+    match tokio::time::timeout(Duration::from_secs(60), backend.connect()).await {
+        Ok(Err(error @ Error::AuthFailed(_))) => {
+            println!("wrong password: {error}");
+            Ok(())
+        }
+        Ok(Err(error)) => Err(format!("the attempt ended as {error:?}, not AuthFailed")),
+        Ok(Ok(())) => {
+            backend.disconnect().await;
+            Err("the attempt connected with a wrong password".into())
+        }
+        Err(_) => Err("the attempt was still waiting after 60 s".into()),
+    }
+}
+
+/// Prints the outcome of one NLA check and keeps the message of a failed one,
+/// so that a run against a hosted runner reports every problem at once.
+fn checked<T>(failures: &mut Vec<String>, what: &str, outcome: Result<T, String>) -> Option<T> {
+    match outcome {
+        Ok(value) => {
+            println!("ok: {what}");
+            Some(value)
+        }
+        Err(message) => {
+            println!("FAILED: {what}: {message}");
+            failures.push(format!("{what}: {message}"));
+            None
+        }
+    }
 }
 
 /// With `ARC_TEST_RDP_SHOT_DIR` set, saves the frame there as `<name>.png`.
@@ -187,47 +234,72 @@ fn save_shot(frame: &Frame, name: &str) {
     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.png")), png);
 }
 
-/// Waits until a light area covers the middle of the screen: the maximized
-/// Notepad that the Windows workflow's Startup shortcut opens in the test
-/// user's new session. The first logon of a profile is slow on a hosted runner,
-/// so this allows far longer than `wait_for_desktop`.
-async fn wait_for_light_area(session: &SessionHandle) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+/// Light pixels of `frame`, sampled every 8 pixels: how many there are and
+/// where their centre lies.
+fn light_samples(frame: &Frame) -> (u64, i32, i32) {
+    let light = |x: u32, y: u32| {
+        frame
+            .pixel(x, y)
+            .is_some_and(|p| p[..3].iter().all(|c| *c >= 200))
+    };
+    let (mut count, mut sum_x, mut sum_y) = (0, 0, 0);
+    for y in (0..frame.height).step_by(8) {
+        for x in (0..frame.width).step_by(8) {
+            if light(x, y) {
+                count += 1;
+                sum_x += u64::from(x);
+                sum_y += u64::from(y);
+            }
+        }
+    }
+    let centre = |sum| i32::try_from(sum / count.max(1)).expect("a position");
+    (count, centre(sum_x), centre(sum_y))
+}
+
+/// Waits until at least 30% of the screen is light and returns the centre of
+/// that area: the Notepad the Windows workflow's Startup shortcut opens in the
+/// test user's new session, maximized or not. The first logon of a profile is
+/// slow on a hosted runner, so this allows far longer than `wait_for_desktop`.
+async fn wait_for_light_area(session: &SessionHandle) -> Result<(i32, i32), String> {
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(150);
+    let mut next_shot = start;
     loop {
         let frame = session.frame().expect("a frame");
-        let light = |x: u32, y: u32| {
-            frame
-                .pixel(x, y)
-                .is_some_and(|p| p[..3].iter().all(|c| *c >= 200))
-        };
-        let xs = [frame.width / 4, frame.width / 2, frame.width * 3 / 4];
-        let ys = [
-            frame.height / 6,
-            frame.height / 3,
-            frame.height / 2,
-            frame.height * 2 / 3,
-        ];
-        if xs.iter().all(|x| ys.iter().all(|y| light(*x, *y))) {
+        let (count, x, y) = light_samples(&frame);
+        // One sample stands for 8 x 8 pixels.
+        let percent = count * 64 * 100 / u64::from(frame.width * frame.height).max(1);
+        if percent >= 30 {
             println!(
-                "a light area covers the middle of the {}x{} session",
-                frame.width, frame.height
+                "{percent}% of the {}x{} session is light after {}s, centred on ({x}, {y})",
+                frame.width,
+                frame.height,
+                start.elapsed().as_secs()
             );
             save_shot(&frame, "notepad");
-            return;
+            return Ok((x, y));
         }
         let state = session.state();
-        if !state.is_connected() || tokio::time::Instant::now() >= deadline {
+        let ended = !state.is_connected();
+        if ended || tokio::time::Instant::now() >= deadline {
             save_shot(&frame, "no-notepad");
-            panic!(
-                "the session never showed Notepad ({state:?}): {} sampled colours, the middle stayed {:?}",
+            return Err(format!(
+                "the session {} show Notepad ({state:?}): only {percent}% of it is light, {} sampled colours, the middle is {:?}",
+                if ended {
+                    "ended before it could"
+                } else {
+                    "did not"
+                },
                 sample_colours(&frame),
                 frame.pixel(frame.width / 2, frame.height / 2)
-            );
+            ));
         }
-        let _ = session
-            .wait_for_change(Duration::from_secs(5), None)
-            .await
-            .expect("a frame change");
+        // A frame every 20 s shows how far the first logon got.
+        if tokio::time::Instant::now() >= next_shot {
+            save_shot(&frame, &format!("waiting-{}s", start.elapsed().as_secs()));
+            next_shot = tokio::time::Instant::now() + Duration::from_secs(20);
+        }
+        let _ = session.wait_for_change(Duration::from_secs(5), None).await;
     }
 }
 
@@ -246,7 +318,7 @@ async fn send_and_expect_change(
     session: &SessionHandle,
     before: &Frame,
     commands: &[Command],
-) -> Frame {
+) -> Result<Frame, String> {
     session
         .input(
             commands,
@@ -256,36 +328,33 @@ async fn send_and_expect_change(
             },
         )
         .await
-        .expect("send input");
+        .map_err(|error| format!("sending input: {error}"))?;
     let mut changed = session.frame().expect("a frame");
     if arc_core::image::diff(before, &changed).changed_ratio <= 0.0001 {
         changed = session
             .wait_for_change(Duration::from_secs(10), Some(0.0001))
             .await
-            .expect("wait for a frame")
-            .expect("the commands change the screen");
+            .map_err(|error| format!("waiting for a frame: {error}"))?
+            .ok_or_else(|| "nothing changed on the screen within 10 s".to_string())?;
     }
-    changed
+    Ok(changed)
 }
 
-/// Sets the client clipboard, pastes it into Notepad, types after it and copies
-/// the whole document back. The client clipboard must then read as the pasted
+/// Clicks into Notepad at `at`, pastes the client clipboard, types after it and
+/// copies the whole document back. The client clipboard must then read as the pasted
 /// and the typed text, which shows that typing and both clipboard directions
 /// reached the session.
-async fn nla_typing_and_clipboard(session: &SessionHandle) {
+async fn nla_typing_and_clipboard(session: &SessionHandle, at: (i32, i32)) -> Result<(), String> {
     const PASTED: &str = "arc-clipboard-7";
     const TYPED: &str = "-typed-42";
     let before = session.frame().expect("a frame");
-    let (x, y) = (
-        i32::try_from(before.width / 2).expect("a frame width"),
-        i32::try_from(before.height / 2).expect("a frame height"),
-    );
+    let (x, y) = at;
     session
         .clipboard(ClipboardOp::Set {
             text: PASTED.into(),
         })
         .await
-        .expect("set the clipboard");
+        .map_err(|error| format!("setting the clipboard: {error}"))?;
     let changed = send_and_expect_change(
         session,
         &before,
@@ -303,7 +372,7 @@ async fn nla_typing_and_clipboard(session: &SessionHandle) {
             Command::Type { text: TYPED.into() },
         ],
     )
-    .await;
+    .await?;
     let diff = arc_core::image::diff(&before, &changed);
     println!(
         "after pasting and typing: {:.2}% of the pixels changed, bounds {:?}",
@@ -317,42 +386,25 @@ async fn nla_typing_and_clipboard(session: &SessionHandle) {
             &InputOptions::default(),
         )
         .await
-        .expect("select all and copy");
+        .map_err(|error| format!("selecting all and copying: {error}"))?;
     let expected = format!("{PASTED}{TYPED}");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let text = session
+    // Until the server's copy arrives this reads the text set above.
+    let mut last = None;
+    while tokio::time::Instant::now() < deadline {
+        last = session
             .clipboard(ClipboardOp::Get)
             .await
-            .expect("read the clipboard");
-        // Until the server's copy arrives this still reads the text set above.
-        if text.as_deref() == Some(expected.as_str()) || tokio::time::Instant::now() >= deadline {
-            assert_eq!(
-                text,
-                Some(expected),
-                "the text copied in the session must reach the client clipboard"
-            );
-            return;
+            .map_err(|error| format!("reading the clipboard: {error}"))?;
+        if last.as_deref() == Some(expected.as_str()) {
+            println!("the client clipboard reads {expected:?} after the copy in Notepad");
+            return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-}
-
-/// With NLA, CredSSP checks the password before any session exists, so a wrong
-/// one must end the attempt as an authentication failure.
-async fn nla_wrong_password_is_auth_failed(endpoint: &Endpoint) {
-    let mut wrong = endpoint.clone();
-    wrong.password = Some(SecretString::new("not-the-password"));
-    let backend = RdpFactory.create(&wrong).await.expect("an RDP backend");
-    let error = tokio::time::timeout(Duration::from_secs(60), backend.connect())
-        .await
-        .expect("a wrong password ends the connection attempt")
-        .expect_err("a wrong password must not connect");
-    println!("wrong password: {error}");
-    assert!(
-        matches!(error, Error::AuthFailed(_)),
-        "a wrong password is an authentication failure, got {error:?}"
-    );
+    Err(format!(
+        "the client clipboard reads {last:?} 10 s after the copy in Notepad, not {expected:?}"
+    ))
 }
 
 #[tokio::test]
@@ -381,8 +433,18 @@ async fn live_rdp_shows_the_desktop_and_accepts_typing() {
     endpoint.password = Some(SecretString::new(password));
     let endpoint_template = endpoint.clone();
 
+    let mut failures = Vec::new();
     if nla {
-        assert_server_requires_nla(&address).await;
+        checked(
+            &mut failures,
+            "the server requires CredSSP",
+            nla_server_requires_nla(&address).await,
+        );
+        checked(
+            &mut failures,
+            "a wrong password is AuthFailed",
+            nla_wrong_password_is_auth_failed(&endpoint_template).await,
+        );
     }
 
     let mut registry = BackendRegistry::new();
@@ -395,9 +457,14 @@ async fn live_rdp_shows_the_desktop_and_accepts_typing() {
         .expect("connect");
     let summary = session.summary();
     println!("connected: {}", summary.backend);
+    let mut notepad = None;
     if nla {
         save_shot(&session.frame().expect("a frame"), "connected");
-        wait_for_light_area(&session).await;
+        notepad = checked(
+            &mut failures,
+            "Notepad fills the session",
+            wait_for_light_area(&session).await,
+        );
     }
 
     let desktop = wait_for_desktop(&session).await;
@@ -423,11 +490,22 @@ async fn live_rdp_shows_the_desktop_and_accepts_typing() {
     );
 
     if nla {
-        nla_typing_and_clipboard(&session).await;
+        if let Some(at) = notepad {
+            checked(
+                &mut failures,
+                "typing and the clipboard reach the session",
+                nla_typing_and_clipboard(&session, at).await,
+            );
+        }
         sessions.close(&session.id).await.unwrap();
         assert_eq!(session.state(), SessionState::Disconnected);
         assert!(sessions.list().is_empty());
-        nla_wrong_password_is_auth_failed(&endpoint_template).await;
+        assert!(
+            failures.is_empty(),
+            "{} NLA check(s) failed:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
         return;
     }
 
