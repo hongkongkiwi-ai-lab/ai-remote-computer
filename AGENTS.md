@@ -195,12 +195,14 @@ plain git (`git init --object-format=sha256`, then `git fetch` by commit);
 keep that step when editing CI. A clone inherits the format; when creating a
 repository by hand use `git init --object-format=sha256`.
 
-Releases: pushing a `v*` tag runs `.github/workflows/release.yml`, which
-publishes the binaries, archive and `SHA256SUMS` listed in `README.md`. The
-Homebrew formula is `packaging/homebrew/arc.rb` (tap
-`hongkongkiwi-ai-lab/homebrew-tap`); the container image is
-`ghcr.io/hongkongkiwi-ai-lab/ai-remote-computer:<version>` with a `:latest`
-tag.
+Releases: bump `version` in the root `Cargo.toml` and the `version` literal
+of the `#[tool_handler]` in `crates/arc-server/src/mcp.rs` (the macro takes a
+literal, not `env!`), then push a `v*` tag. `.github/workflows/release.yml`
+publishes the archives and `SHA256SUMS` and pushes
+`ghcr.io/hongkongkiwi-ai-lab/ai-remote-computer:<version>` and `:latest`. The
+Homebrew formula lives only in the unified tap
+`hongkongkiwi-ai-lab/homebrew-tap`, whose `auto-update.yml` syncs it from the
+release every day; this repository keeps no copy of it.
 
 ## Pull requests
 
