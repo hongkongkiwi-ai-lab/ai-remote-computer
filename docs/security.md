@@ -93,7 +93,8 @@
   networks. The legacy `None` authentication is only selected when the server
   offers nothing else and the device does not ask for a specific method.
 - **macOS Screen Sharing (ARD) Diffie-Hellman** uses a prime supplied by the
-  server (the client accepts 512 to 2048 bits); the private exponent is random
+  server (the client accepts 512-bit to 4096-bit groups; current macOS sends
+  4096-bit ones); the private exponent is random
   per connection and the modpow (`num-bigint`) is not constant-time. The
   exponent is ephemeral: a leak would expose one session's credentials
   verification, and the scheme itself is Apple's legacy one. The user name and
