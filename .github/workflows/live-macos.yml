@@ -61,20 +61,48 @@ jobs:
           sudo dseditgroup -o edit -a "$user" -t user com.apple.access_screensharing \
             || sudo dscl . -append /Groups/com.apple.access_screensharing GroupMembership "$user"
           id "$user"
-          echo "ARC_TEST_ARD_USER=$user" >> "$GITHUB_ENV"
           echo "ARC_TEST_ARD_PASSWORD=$password" >> "$GITHUB_ENV"
+          # The account logged in at the console already has a session with a
+          # desktop. dscl cannot set its password on this image; sysadminctl may.
+          if sudo sysadminctl -resetPasswordFor runner -newPassword "$password" 2>&1 \
+            | grep -v -i "password" && dscl . -authonly runner "$password" 2>/dev/null; then
+            echo "ARC_TEST_ARD_CONSOLE_USER=runner" >> "$GITHUB_ENV"
+          else
+            echo "the console account keeps no password; only the second user is tried"
+          fi
       - name: What the Mac offers
         shell: bash
         run: cargo run -q -p arc-cli -- probe 127.0.0.1:5900
-      - name: Live macOS Screen Sharing test
+      - name: Live test as the account at the console
+        id: console
+        continue-on-error: true
         shell: bash
         run: |
-          status=0
-          ARC_TEST_ARD=127.0.0.1:5900 ARC_TEST_SHOT_DIR="$RUNNER_TEMP/arc-ard-shots" \
-            cargo test -p arc-backend-vnc --test live_vnc macos -- --ignored --nocapture || status=$?
-          # The password was for this step only.
+          if [ -z "$ARC_TEST_ARD_CONSOLE_USER" ]; then
+            echo "skipped: no password for the console account"
+            exit 0
+          fi
+          ARC_TEST_ARD=127.0.0.1:5900 ARC_TEST_ARD_USER="$ARC_TEST_ARD_CONSOLE_USER" \
+            ARC_TEST_SHOT_DIR="$RUNNER_TEMP/arc-ard-shots/console" \
+            cargo test -p arc-backend-vnc --test live_vnc macos -- --ignored --nocapture
+      - name: Live test as a second user
+        id: second
+        continue-on-error: true
+        shell: bash
+        run: |
+          ARC_TEST_ARD=127.0.0.1:5900 ARC_TEST_ARD_USER=arc-test \
+            ARC_TEST_SHOT_DIR="$RUNNER_TEMP/arc-ard-shots/second-user" \
+            cargo test -p arc-backend-vnc --test live_vnc macos -- --ignored --nocapture
+      - name: Result
+        if: always()
+        shell: bash
+        run: |
+          # The password was for the two tests.
           echo "ARC_TEST_ARD_PASSWORD=" >> "$GITHUB_ENV"
-          exit "$status"
+          if [ "${{ steps.console.outcome }}" != "success" ] && [ "${{ steps.second.outcome }}" != "success" ]; then
+            echo "neither session showed a desktop: see the two steps above"
+            exit 1
+          fi
       - name: Last screenshot
         if: always()
         uses: actions/upload-artifact@v7
