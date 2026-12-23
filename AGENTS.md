@@ -162,8 +162,11 @@ Facts that follow from the code, easy to get wrong:
   and `arc-ssh`'s `live_ssh` against the throwaway sshd of
   `crates/arc-ssh/scripts/live-sshd.sh` (`eval "$(... up)"`, then
   `cargo test -p arc-ssh -- --include-ignored`, then `... down`). CI runs all
-  three on Ubuntu, and `live-windows.yml` runs the RDP test over CredSSP
-  against a hosted Windows runner with Remote Desktop and NLA switched on.
+  three on Ubuntu, `live-windows.yml` runs the RDP test over CredSSP against
+  a hosted Windows runner with Remote Desktop and NLA switched on, and
+  `live-macos.yml` runs the macOS Screen Sharing logon test against a hosted
+  macOS with Screen Sharing switched on (the logon and first frame only: a
+  new account gets no session there).
   Run them when touching a backend. Nothing under `~/.ssh`
   is read or written: the script generates its own key and `known_hosts`.
   `live_rustdesk` (`ARC_TEST_RUSTDESK_ID`, `_PASSWORD`, `_SERVER`, `_KEY`,

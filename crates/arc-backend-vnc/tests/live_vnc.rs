@@ -386,19 +386,15 @@ async fn live_vnc_tls_off_is_refused_by_the_tls_only_server() {
 ///   cargo test -p arc-backend-vnc --test live_vnc macos -- --ignored --nocapture
 /// ```
 ///
-/// The endpoint is somebody's real desktop, so the test sends no input: it
-/// connects, looks at the screen and closes the session.
-#[tokio::test]
-#[ignore = "needs ARC_TEST_ARD_USER and ARC_TEST_ARD_PASSWORD; see the test documentation"]
-async fn live_macos_screen_sharing_shows_the_desktop() {
+/// The endpoint is somebody's real desktop, so these tests send no input.
+/// `None` when the variables are not set; the tests then skip.
+async fn macos_session() -> Option<(Arc<SessionManager>, Arc<SessionHandle>)> {
     let address = std::env::var("ARC_TEST_ARD").unwrap_or_else(|_| "127.0.0.1:5900".into());
-    // Only a machine with an account to log in to can run this; elsewhere it skips.
     let (Ok(user), Ok(password)) = (
         std::env::var("ARC_TEST_ARD_USER"),
         std::env::var("ARC_TEST_ARD_PASSWORD"),
     ) else {
-        println!("skipped: set ARC_TEST_ARD_USER and ARC_TEST_ARD_PASSWORD");
-        return;
+        return None;
     };
     let (host, port) = address
         .rsplit_once(':')
@@ -431,6 +427,29 @@ async fn live_macos_screen_sharing_shows_the_desktop() {
         "{}",
         summary.backend
     );
+    Some((sessions, session))
+}
+
+/// The logon and the first frame. This is as far as a Mac gets that has no
+/// session to show the account (a hosted macOS gives a new user none).
+#[tokio::test]
+#[ignore = "needs ARC_TEST_ARD_USER and ARC_TEST_ARD_PASSWORD; see the test documentation"]
+async fn live_macos_screen_sharing_logon_and_first_frame() {
+    let Some((sessions, session)) = macos_session().await else {
+        println!("skipped: set ARC_TEST_ARD_USER and ARC_TEST_ARD_PASSWORD");
+        return;
+    };
+    sessions.close(&session.id).await.unwrap();
+}
+
+/// A drawn desktop. Needs a Mac where the account gets a session.
+#[tokio::test]
+#[ignore = "needs ARC_TEST_ARD_USER and ARC_TEST_ARD_PASSWORD; see the test documentation"]
+async fn live_macos_screen_sharing_shows_the_desktop() {
+    let Some((sessions, session)) = macos_session().await else {
+        println!("skipped: set ARC_TEST_ARD_USER and ARC_TEST_ARD_PASSWORD");
+        return;
+    };
     let colours = desktop_colours_within(&session, Duration::from_secs(120)).await;
     assert!(
         colours >= 3,

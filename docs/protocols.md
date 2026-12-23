@@ -69,11 +69,18 @@ to `Super_L`/`Super_R` (Command on macOS).
 buttons 1 to 3 and wheel notches to the wheel buttons.
 
 Verified live against Xvfb + x11vnc. The ARD Diffie-Hellman authentication
-was run against a Mac with Screen Sharing on: the handshake completes with the
-4096-bit group that current macOS sends, and the server verifies the password,
-but refuses the session at its authorization step (issue #12). The `macos`
-live test in `crates/arc-backend-vnc/tests/live_vnc.rs` turns green once that
-is solved; it sends no input.
+is verified on a clean macOS in CI (`.github/workflows/live-macos.yml`): the
+handshake completes with the 4096-bit group that current macOS sends, the
+server accepts the credentials and sends a first frame. Two findings came
+out of that. macOS closes the connection on the Extended Clipboard
+pseudo-encoding ("text clipboard size out of range"), so Screen Sharing
+devices get the classic cut text instead. And what the session shows is not
+verified: the hosted macOS gives a new account no session ("session not found
+for agent"), and on the one real Mac tried the server refused the console
+account's own session after verifying the password (issue #12). The
+`live_macos_screen_sharing_shows_the_desktop` test in
+`crates/arc-backend-vnc/tests/live_vnc.rs` is for a Mac where the account
+gets a session; it sends no input.
 
 ## RDP (`rdp`)
 

@@ -50,10 +50,13 @@ Verified live:
 
 Not yet verified against real targets:
 
-- **macOS Screen Sharing** (ARD Diffie-Hellman authentication): against one
-  Mac the handshake completes and the server verifies the password, but
-  refuses the session at its authorization step; see issue #12. The `macos`
-  live test is in place and sends no input.
+- **macOS Screen Sharing** (ARD Diffie-Hellman authentication): the logon
+  and the first frame are verified on a clean macOS in CI
+  (`.github/workflows/live-macos.yml`). What the session shows is not: the
+  hosted macOS gives a new account no session, and on the one real Mac tried
+  the server refused the console account's own session after verifying the
+  password (issue #12). The `shows_the_desktop` live test is in place for a
+  Mac where the account gets a session, and sends no input.
 
 See [Testing](#testing) and [Roadmap](#roadmap).
 
