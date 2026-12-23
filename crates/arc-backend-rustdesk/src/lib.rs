@@ -60,6 +60,8 @@ struct State {
     /// Newest screenshot; each capture bumps `generation`.
     frame: Mutex<Option<Arc<Frame>>>,
     last_error: Mutex<Option<Error>>,
+    /// Position of the last `mousemove` sent; button and wheel events carry it too.
+    pointer: Mutex<(i32, i32)>,
     closed: tokio::sync::Notify,
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -102,6 +104,7 @@ impl RustdeskBackend {
             sidecar: AsyncMutex::new(None),
             frame: Mutex::new(None),
             last_error: Mutex::new(None),
+            pointer: Mutex::new((0, 0)),
             closed: tokio::sync::Notify::new(),
             watcher: Mutex::new(None),
         });
@@ -198,6 +201,23 @@ impl RustdeskBackend {
             .unwrap_or(0)
     }
 
+    fn pointer(&self) -> Result<(i32, i32)> {
+        self.state
+            .pointer
+            .lock()
+            .map(|pointer| *pointer)
+            .map_err(|_| Error::Backend("pointer lock poisoned".into()))
+    }
+
+    fn set_pointer(&self, pointer: (i32, i32)) -> Result<()> {
+        *self
+            .state
+            .pointer
+            .lock()
+            .map_err(|_| Error::Backend("pointer lock poisoned".into()))? = pointer;
+        Ok(())
+    }
+
     fn sidecar_error(&self, reply: &Value) -> Error {
         let message = reply["message"]
             .as_str()
@@ -218,6 +238,11 @@ impl RustdeskBackend {
             let state = status["state"].as_str().unwrap_or_default();
             if state == "connected" {
                 return Ok(());
+            }
+            // After a refused login the sidecar waits in `awaiting_accept` for a
+            // password it is never given, so there is nothing to wait for.
+            if let Some(reason) = status["login_error"].as_str().filter(|r| !r.is_empty()) {
+                return Err(Error::AuthFailed(reason.to_string()));
             }
             if state == "disconnected" {
                 let reason = status["disconnect_reason"]
@@ -323,7 +348,9 @@ impl RustdeskBackend {
         Err(Error::Backend(last_failure))
     }
 
-    fn input_json(&self, events: &[InputEvent]) -> Vec<Value> {
+    /// The sidecar takes the pointer position with every button and wheel
+    /// event, so `pointer` is the position of the last move.
+    fn input_json(&self, events: &[InputEvent], pointer: &mut (i32, i32)) -> Vec<Value> {
         let mut out = Vec::with_capacity(events.len());
         let button = |button: PointerButton| match button {
             PointerButton::Left
@@ -336,7 +363,10 @@ impl RustdeskBackend {
         };
         for event in events {
             match *event {
-                InputEvent::Move { x, y } => out.push(json!({"type": "mousemove", "x": x, "y": y})),
+                InputEvent::Move { x, y } => {
+                    *pointer = (x, y);
+                    out.push(json!({"type": "mousemove", "x": x, "y": y}))
+                }
                 InputEvent::Button { button: b, state } if b.is_wheel() => {
                     if state == ButtonState::Down {
                         let (vertical, horizontal) = match b {
@@ -345,7 +375,7 @@ impl RustdeskBackend {
                             PointerButton::WheelLeft => (0, -1),
                             _ => (0, 1),
                         };
-                        out.push(json!({"type": "scroll", "vertical": vertical, "horizontal": horizontal, "delta": vertical}));
+                        out.push(json!({"type": "scroll", "x": pointer.0, "y": pointer.1, "dx": horizontal, "dy": vertical}));
                     }
                 }
                 InputEvent::Button { button: b, state } => {
@@ -354,14 +384,16 @@ impl RustdeskBackend {
                     } else {
                         "mouseup"
                     };
-                    out.push(json!({"type": kind, "button": button(b)}));
+                    out.push(
+                        json!({"type": kind, "x": pointer.0, "y": pointer.1, "button": button(b)}),
+                    );
                 }
                 InputEvent::Wheel {
                     horizontal,
                     vertical,
                 } => {
                     if vertical != 0 || horizontal != 0 {
-                        out.push(json!({"type": "scroll", "vertical": vertical, "horizontal": horizontal, "delta": vertical}));
+                        out.push(json!({"type": "scroll", "x": pointer.0, "y": pointer.1, "dx": horizontal, "dy": vertical}));
                     }
                 }
                 // Characters are typed as text; named keys go through key down/up events.
@@ -547,8 +579,14 @@ impl SessionBackend for RustdeskBackend {
     }
 
     async fn input(&self, events: &[InputEvent]) -> Result<()> {
-        for request in self.input_json(events) {
-            self.request(request).await?;
+        let mut pointer = self.pointer()?;
+        // One event at a time, so the pointer only advances for requests the
+        // sidecar took.
+        for event in events {
+            for request in self.input_json(std::slice::from_ref(event), &mut pointer) {
+                self.request(request).await?;
+                self.set_pointer(pointer)?;
+            }
         }
         Ok(())
     }
@@ -625,7 +663,9 @@ mod tests {
     /// A 1x1 opaque PNG.
     const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
-    async fn mock_sidecar() -> (
+    async fn mock_sidecar(
+        status: Value,
+    ) -> (
         std::net::SocketAddr,
         tokio::sync::mpsc::UnboundedReceiver<Value>,
     ) {
@@ -654,9 +694,7 @@ mod tests {
                 let request: Value = serde_json::from_str(&text).unwrap();
                 let _ = tx.send(request.clone());
                 let reply = match request["type"].as_str().unwrap_or_default() {
-                    "status" => {
-                        json!({"type": "status", "state": "connected", "screen": [640, 480]})
-                    }
+                    "status" => status.clone(),
                     "screenshot" => {
                         json!({"type": "screenshot", "format": "png", "width": 1, "height": 1, "age_ms": 0, "data": PNG_1X1})
                     }
@@ -691,6 +729,7 @@ mod tests {
                 sidecar: AsyncMutex::new(None),
                 frame: Mutex::new(None),
                 last_error: Mutex::new(None),
+                pointer: Mutex::new((0, 0)),
                 closed: tokio::sync::Notify::new(),
                 watcher: Mutex::new(None),
             }),
@@ -699,7 +738,10 @@ mod tests {
 
     #[tokio::test]
     async fn request_reply_and_input_translation() {
-        let (addr, mut requests) = mock_sidecar().await;
+        let (addr, mut requests) = mock_sidecar(json!({
+            "type": "status", "state": "connected", "screen": [640, 480]
+        }))
+        .await;
         let backend = backend(addr);
         let (stream, _) = connect_async(format!("ws://{addr}")).await.unwrap();
         *backend.state.sidecar.lock().await = Some(Sidecar {
@@ -734,16 +776,32 @@ mod tests {
             ])
             .await
             .unwrap();
-        let mut kinds = Vec::new();
+        let mut sent = Vec::new();
         for _ in 0..4 {
-            kinds.push(
-                requests.recv().await.unwrap()["type"]
-                    .as_str()
-                    .unwrap()
-                    .to_string(),
-            );
+            sent.push(requests.recv().await.unwrap());
         }
-        assert_eq!(kinds, ["mousemove", "mousedown", "scroll", "keydown"]);
+        // The sidecar wants the pointer position with button and wheel events.
+        assert_eq!(
+            sent,
+            vec![
+                json!({"type": "mousemove", "x": 10, "y": 20}),
+                json!({"type": "mousedown", "x": 10, "y": 20, "button": "left"}),
+                json!({"type": "scroll", "x": 10, "y": 20, "dx": 0, "dy": -2}),
+                json!({"type": "keydown", "key": "ctrl"}),
+            ]
+        );
+        // A button on its own goes to where the pointer was last moved.
+        backend
+            .input(&[InputEvent::Button {
+                button: PointerButton::Left,
+                state: ButtonState::Up,
+            }])
+            .await
+            .unwrap();
+        assert_eq!(
+            requests.recv().await.unwrap(),
+            json!({"type": "mouseup", "x": 10, "y": 20, "button": "left"})
+        );
 
         let err = backend
             .request(json!({"type": "bogus"}))
@@ -763,6 +821,48 @@ mod tests {
             .unwrap();
         #[cfg(not(windows))]
         Command::new("sleep").arg("30").spawn().unwrap()
+    }
+
+    /// A backend whose sidecar socket answers `status` with `status`.
+    async fn backend_with_status(status: Value) -> RustdeskBackend {
+        let (addr, _requests) = mock_sidecar(status).await;
+        let backend = backend(addr);
+        let (stream, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+        *backend.state.sidecar.lock().await = Some(Sidecar {
+            child: spawn_sleeper(),
+            socket: AsyncMutex::new(stream),
+        });
+        backend
+    }
+
+    #[tokio::test]
+    async fn refused_login_is_auth_failed_and_an_ended_session_says_why() {
+        // After a refused login the sidecar stays in `awaiting_accept` and only
+        // `login_error` tells; a failed connection reports `disconnect_reason`.
+        let backend = backend_with_status(json!({
+            "type": "status",
+            "state": "awaiting_accept",
+            "login_error": "Wrong Password",
+            "target_id": "123456789",
+        }))
+        .await;
+        let err = backend.wait_connected().await.err().unwrap();
+        assert!(
+            matches!(err, Error::AuthFailed(ref reason) if reason == "Wrong Password"),
+            "{err}"
+        );
+
+        let backend = backend_with_status(json!({
+            "type": "status",
+            "state": "disconnected",
+            "disconnect_reason": "Connection failed: Key mismatch",
+        }))
+        .await;
+        let err = backend.wait_connected().await.err().unwrap();
+        assert!(
+            matches!(err, Error::ConnectionClosed(ref reason) if reason == "Connection failed: Key mismatch"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

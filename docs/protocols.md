@@ -139,20 +139,39 @@ rendezvous server) is required; `key` is the server key.
 | connect | poll `{"type":"status"}` until `state == "connected"` (60 s at most), then take a screenshot |
 | screenshot | `{"type":"screenshot","max_width":0,"format":"png"}` |
 | displays | `{"type":"screensize"}` |
-| move / buttons | `mousemove`, `mousedown`, `mouseup` |
-| wheel | `scroll` with `vertical`/`horizontal`/`delta` |
+| move | `mousemove` with `x`, `y` |
+| buttons | `mousedown` / `mouseup` with `x`, `y` and `button`, at the last position moved to |
+| wheel | `scroll` with `x`, `y`, `dx` and `dy` |
 | text | `type` with `text`, one character per event |
 | keys | `keydown` / `keyup` with the key name |
 | disconnect | `release_all`, then stop the process |
+
+The sidecar answers a request it cannot decode with `{"type":"error"}`
+and names the first missing field. `x` and `y` are required with every
+button and wheel event, so the backend sends the position of the last
+`mousemove` with them. A negative `dy` scrolls up. Key names are the ones
+`arc` prints for a key, in lower case (`enter`, `ctrl`, `l`); the sidecar
+answers `ok` to any name, and only those three have been checked against a
+live target.
 
 There is no push channel, so every screenshot is a fresh request and the frame
 generation changes only then. Clipboard access is not supported through the
 sidecar, and a `rustdesk` device with an `ssh` option is refused.
 
-The sidecar's document describes the request types but not every argument
-name; `scroll` and key names are best effort and marked experimental until
-they have been checked against a live target. The backend has only been run
-against a mock that speaks this protocol.
+A `status` reply says why a session is not up. A refused login leaves the
+sidecar in `awaiting_accept` with `login_error` set (`Wrong Password`), where
+it waits for a password it is never given, so `arc` reports that as an
+authentication failure at once. A connection that could not be made ends in
+`disconnected` with `disconnect_reason` (`Connection failed: Key mismatch`,
+`Connection failed: ID does not exist`), which `arc` reports as a closed
+session.
+
+Checked against the open-source client, the official rendezvous and relay
+servers and the sidecar's WebSocket API; the live test
+(`crates/arc-backend-rustdesk/tests/live_rustdesk.rs`, run by
+`.github/workflows/live-rustdesk.yml` with the fixtures in
+`tests/fixtures/rustdesk/`) repeats the connect, screenshot, button, text and
+key paths in CI.
 
 ## SSH companion (`ssh`, `ssh_options`)
 

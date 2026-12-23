@@ -1,0 +1,104 @@
+name: Live RustDesk
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/live-rustdesk.yml
+      - crates/arc-backend-rustdesk/**
+      - tests/fixtures/rustdesk/**
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep local sccache-style wrappers out of CI builds.
+  RUSTC_WRAPPER: ""
+
+jobs:
+  rustdesk:
+    name: RustDesk against a controlled endpoint through a rendezvous server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out (SHA-256 repository)
+        # actions/checkout cannot fetch SHA-256 repositories; plain git can.
+        shell: bash
+        run: |
+          git init --object-format=sha256 -q
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' '${{ github.token }}' | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout --detach --quiet FETCH_HEAD
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # hbbs is the rendezvous server, hbbr the relay; both listen on the runner's
+      # loopback, where the endpoint and the sidecar reach them as 127.0.0.1:21116.
+      - name: Rendezvous and relay server (hbbs, hbbr)
+        run: |
+          docker run -d --rm --name arc-test-rustdesk-hbbs --network host rustdesk/rustdesk-server:1.1.16 hbbs -r 127.0.0.1:21117
+          docker run -d --rm --name arc-test-rustdesk-hbbr --network host rustdesk/rustdesk-server:1.1.16 hbbr
+          # hbbs makes its key pair on first start and prints the public key.
+          key=
+          for _ in $(seq 1 30); do
+            key=$(docker logs arc-test-rustdesk-hbbs 2>&1 | sed -n 's/.*Key: //p' | tail -1)
+            [ -n "$key" ] && break
+            sleep 1
+          done
+          if [ -z "$key" ]; then
+            docker logs arc-test-rustdesk-hbbs
+            exit 1
+          fi
+          echo "ARC_TEST_RUSTDESK_KEY=$key" >> "$GITHUB_ENV"
+      - name: Controlled endpoint (RustDesk 1.5.5 in service mode on Xvfb)
+        run: |
+          docker build -t arc-test-rustdesk tests/fixtures/rustdesk
+          docker run -d --rm --name arc-test-rustdesk --network host -e ARC_RUSTDESK_KEY="$ARC_TEST_RUSTDESK_KEY" arc-test-rustdesk
+      - name: Extract the sidecar from the public image
+        # arc starts the sidecar next to itself, so it has to be a file on the runner.
+        run: |
+          cid=$(docker create --platform linux/amd64 ghcr.io/hongkongkiwi-ai-lab/rustdesk-ai-remote:latest)
+          docker cp "$cid:/opt/rd-mcp/headless-client" "$RUNNER_TEMP/headless-client"
+          docker rm "$cid" >/dev/null
+          chmod +x "$RUNNER_TEMP/headless-client"
+          "$RUNNER_TEMP/headless-client" --version
+          echo "ARC_RUSTDESK_CLIENT=$RUNNER_TEMP/headless-client" >> "$GITHUB_ENV"
+      - name: Wait until the endpoint is registered
+        run: |
+          # The endpoint picks a numeric ID on first start and registers it with
+          # hbbs, which logs every registration as `update_pk <id> ...`.
+          id=
+          for _ in $(seq 1 60); do
+            id=$(docker logs arc-test-rustdesk-hbbs 2>&1 | sed -n 's/.*update_pk \([0-9]*\) .*/\1/p' | tail -1)
+            [ -n "$id" ] && break
+            sleep 2
+          done
+          if [ -z "$id" ]; then
+            docker logs arc-test-rustdesk
+            docker exec arc-test-rustdesk tail -n 60 /root/.local/share/logs/RustDesk/server/rustdesk_rCURRENT.log
+            exit 1
+          fi
+          echo "endpoint registered as $id"
+          echo "ARC_TEST_RUSTDESK_ID=$id" >> "$GITHUB_ENV"
+      - name: Live RustDesk test
+        run: cargo test -p arc-backend-rustdesk --test live_rustdesk -- --ignored --nocapture
+        env:
+          ARC_TEST_RUSTDESK_PASSWORD: rustdeskpass
+          ARC_TEST_RUSTDESK_SERVER: 127.0.0.1:21116
+          ARC_TEST_RUSTDESK_SHOT_DIR: ${{ runner.temp }}/arc-rustdesk-shots
+      - name: Session screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: live-rustdesk-session
+          path: ${{ runner.temp }}/arc-rustdesk-shots
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Rendezvous server and endpoint logs
+        if: failure()
+        run: |
+          docker logs arc-test-rustdesk-hbbs
+          docker logs arc-test-rustdesk
+          docker exec arc-test-rustdesk tail -n 60 /root/.local/share/logs/RustDesk/server/rustdesk_rCURRENT.log

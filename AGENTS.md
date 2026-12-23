@@ -166,6 +166,11 @@ Facts that follow from the code, easy to get wrong:
   against a hosted Windows runner with Remote Desktop and NLA switched on.
   Run them when touching a backend. Nothing under `~/.ssh`
   is read or written: the script generates its own key and `known_hosts`.
+  `live_rustdesk` (`ARC_TEST_RUSTDESK_ID`, `_PASSWORD`, `_SERVER`, `_KEY`,
+  `ARC_RUSTDESK_CLIENT`; see `tests/fixtures/rustdesk/`) runs in
+  `live-rustdesk.yml` against a RustDesk endpoint and a rendezvous server in
+  Docker, with the sidecar taken from the public
+  `ghcr.io/hongkongkiwi-ai-lab/rustdesk-ai-remote` image as a black box.
 - The keychain round trip is macOS-only and ignored: `cargo test -p arc-store
   keychain -- --ignored` (it writes and removes the real keychain item).
 - CI (`.github/workflows/ci.yml`) runs format, clippy and docs with
