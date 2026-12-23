@@ -26,6 +26,20 @@ pub(crate) const CLIENT_ENCODINGS: [i32; 9] = [
     ENC_EXT_CLIPBOARD,
 ];
 
+/// What macOS Screen Sharing gets: it closes the connection on the Extended
+/// Clipboard pseudo-encoding ("text clipboard size out of range"), so the
+/// clipboard stays the classic Latin-1 cut text there.
+pub(crate) const CLIENT_ENCODINGS_APPLE: [i32; 8] = [
+    ENC_ZRLE,
+    ENC_HEXTILE,
+    ENC_COPYRECT,
+    ENC_ZLIB,
+    ENC_RAW,
+    ENC_DESKTOP_SIZE,
+    ENC_EXT_DESKTOP_SIZE,
+    ENC_LAST_RECT,
+];
+
 pub(crate) const MSG_FRAMEBUFFER_UPDATE: u8 = 0;
 pub(crate) const MSG_SET_COLOUR_MAP_ENTRIES: u8 = 1;
 pub(crate) const MSG_BELL: u8 = 2;
@@ -296,7 +310,7 @@ impl<R: AsyncReadExt + Unpin> Reader<R> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClientMsg {
     SetPixelFormat(PixelFormat),
-    SetEncodings,
+    SetEncodings(&'static [i32]),
     UpdateRequest {
         incremental: bool,
         width: u16,
@@ -325,11 +339,11 @@ impl ClientMsg {
                 out.extend_from_slice(&[0; 3]);
                 out.extend_from_slice(&fmt.encode());
             }
-            ClientMsg::SetEncodings => {
+            ClientMsg::SetEncodings(encodings) => {
                 out.push(MSG_SET_ENCODINGS);
                 out.push(0);
-                out.extend_from_slice(&(CLIENT_ENCODINGS.len() as u16).to_be_bytes());
-                for enc in CLIENT_ENCODINGS {
+                out.extend_from_slice(&(encodings.len() as u16).to_be_bytes());
+                for enc in *encodings {
                     out.extend_from_slice(&enc.to_be_bytes());
                 }
             }
@@ -446,5 +460,21 @@ mod tests {
         out.clear();
         ClientMsg::CutTextExtended(vec![1, 2, 3]).encode(&mut out);
         assert_eq!(&out[..8], &[6, 0, 0, 0, 0xff, 0xff, 0xff, 0xfd]);
+    }
+
+    #[test]
+    fn apple_servers_are_not_offered_the_extended_clipboard() {
+        // macOS Screen Sharing closes the connection on it; the classic cut
+        // text and every screen encoding stay.
+        assert!(!CLIENT_ENCODINGS_APPLE.contains(&ENC_EXT_CLIPBOARD));
+        assert!(CLIENT_ENCODINGS.contains(&ENC_EXT_CLIPBOARD));
+        assert_eq!(
+            CLIENT_ENCODINGS_APPLE,
+            CLIENT_ENCODINGS
+                .iter()
+                .copied()
+                .filter(|encoding| *encoding != ENC_EXT_CLIPBOARD)
+                .collect::<Vec<_>>()[..]
+        );
     }
 }

@@ -27,12 +27,12 @@ use crate::auth::{self, RfbVersion, SecurityPreference};
 use crate::decode::{self, RectSink};
 use crate::keysym;
 use crate::rfb::{
-    CLIENT_FORMAT, CLIP_ACTION_CAPS, CLIP_ACTION_NOTIFY, CLIP_ACTION_PROVIDE, CLIP_ACTION_REQUEST,
-    CLIP_FORMAT_TEXT, ClientMsg, ENC_COPYRECT, ENC_DESKTOP_SIZE, ENC_EXT_DESKTOP_SIZE, ENC_HEXTILE,
-    ENC_LAST_RECT, ENC_RAW, ENC_ZLIB, ENC_ZRLE, MASK_LEFT, MASK_MIDDLE, MASK_RIGHT,
-    MASK_WHEEL_DOWN, MASK_WHEEL_LEFT, MASK_WHEEL_RIGHT, MASK_WHEEL_UP, MAX_FRAMEBUFFER_PIXELS,
-    MSG_BELL, MSG_FRAMEBUFFER_UPDATE, MSG_SERVER_CUT_TEXT, MSG_SET_COLOUR_MAP_ENTRIES, PixelFormat,
-    Reader,
+    CLIENT_ENCODINGS, CLIENT_ENCODINGS_APPLE, CLIENT_FORMAT, CLIP_ACTION_CAPS, CLIP_ACTION_NOTIFY,
+    CLIP_ACTION_PROVIDE, CLIP_ACTION_REQUEST, CLIP_FORMAT_TEXT, ClientMsg, ENC_COPYRECT,
+    ENC_DESKTOP_SIZE, ENC_EXT_DESKTOP_SIZE, ENC_HEXTILE, ENC_LAST_RECT, ENC_RAW, ENC_ZLIB,
+    ENC_ZRLE, MASK_LEFT, MASK_MIDDLE, MASK_RIGHT, MASK_WHEEL_DOWN, MASK_WHEEL_LEFT,
+    MASK_WHEEL_RIGHT, MASK_WHEEL_UP, MAX_FRAMEBUFFER_PIXELS, MSG_BELL, MSG_FRAMEBUFFER_UPDATE,
+    MSG_SERVER_CUT_TEXT, MSG_SET_COLOUR_MAP_ENTRIES, PixelFormat, Reader,
 };
 use crate::tls;
 
@@ -809,13 +809,19 @@ impl VncBackend {
         );
         *self.shared.writer.lock().await = Some(writer);
 
-        self.shared
-            .send_many(&[
-                ClientMsg::SetPixelFormat(CLIENT_FORMAT),
-                ClientMsg::SetEncodings,
-                ClientMsg::CutTextExtended(clipboard_caps_payload()),
-            ])
-            .await?;
+        let apple = self.protocol == Protocol::Ard;
+        let mut setup = vec![
+            ClientMsg::SetPixelFormat(CLIENT_FORMAT),
+            ClientMsg::SetEncodings(if apple {
+                &CLIENT_ENCODINGS_APPLE
+            } else {
+                &CLIENT_ENCODINGS
+            }),
+        ];
+        if !apple {
+            setup.push(ClientMsg::CutTextExtended(clipboard_caps_payload()));
+        }
+        self.shared.send_many(&setup).await?;
         let task = tokio::spawn(reader_loop(reader, self.shared.clone()));
         *self.reader_task.lock().await = Some(task);
         let baseline = self.shared.request_full().await?;
