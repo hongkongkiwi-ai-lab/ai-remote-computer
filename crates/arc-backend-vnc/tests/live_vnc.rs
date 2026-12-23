@@ -48,10 +48,31 @@ pub async fn live_session(
     endpoint: Endpoint,
     register: impl FnOnce(&mut BackendRegistry),
 ) -> (Arc<SessionManager>, Arc<SessionHandle>) {
+    live_session_tolerant(
+        endpoint,
+        register,
+        arc_core::session::DEFAULT_CONNECT_TIMEOUT,
+        Duration::from_secs(60),
+    )
+    .await
+}
+
+/// [`live_session`] with a longer wait for the first frame, for a server that
+/// first has to set up a login session (macOS Screen Sharing does).
+pub async fn live_session_tolerant(
+    endpoint: Endpoint,
+    register: impl FnOnce(&mut BackendRegistry),
+    first_frame: Duration,
+    overall: Duration,
+) -> (Arc<SessionManager>, Arc<SessionHandle>) {
     let mut registry = BackendRegistry::new();
     register(&mut registry);
-    let sessions = Arc::new(SessionManager::new(Arc::new(registry)));
-    let session = tokio::time::timeout(Duration::from_secs(60), sessions.connect(endpoint))
+    let sessions = Arc::new(SessionManager::new(Arc::new(registry)).with_limits(
+        8,
+        first_frame,
+        arc_core::session::DEFAULT_MAX_RECONNECTS,
+    ));
+    let session = tokio::time::timeout(overall, sessions.connect(endpoint))
         .await
         .expect("connects in time")
         .expect("connect");
@@ -372,7 +393,14 @@ async fn live_macos_screen_sharing_shows_the_desktop() {
     endpoint.username = Some(user);
     endpoint.password = Some(SecretString::new(password));
 
-    let (sessions, session) = live_session(endpoint, register).await;
+    // A first logon on the Mac builds a whole session before anything is drawn.
+    let (sessions, session) = live_session_tolerant(
+        endpoint,
+        register,
+        Duration::from_secs(150),
+        Duration::from_secs(180),
+    )
+    .await;
     let summary = session.summary();
     println!(
         "connected: {} ({}x{})",

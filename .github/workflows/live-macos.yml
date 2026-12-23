@@ -79,4 +79,4 @@ jobs:
         shell: bash
         run: |
           /usr/bin/log show --last 15m --style compact --info --predicate 'process == "screensharingd" OR (process == "opendirectoryd" AND eventMessage CONTAINS "auth")' \
-            | grep -i -E "auth|verified|password|group|privs|level" | tail -40 || true
+            | grep -v -E "xpc:connection|CoreAnalytics|SkyLight" | tail -70 || true
