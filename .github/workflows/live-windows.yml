@@ -1,0 +1,117 @@
+name: Live Windows RDP
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/live-windows.yml
+      - crates/arc-backend-rdp/**
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep local sccache-style wrappers out of CI builds.
+  RUSTC_WRAPPER: ""
+
+jobs:
+  rdp-nla:
+    name: RDP over CredSSP against the runner's own Remote Desktop
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - name: Check out (SHA-256 repository)
+        # actions/checkout cannot fetch SHA-256 repositories; plain git can.
+        shell: bash
+        run: |
+          git init --object-format=sha256 -q
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' '${{ github.token }}' | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout --detach --quiet FETCH_HEAD
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+      - uses: dtolnay/rust-toolchain@stable
+      # aws-lc-rs (IronRDP's TLS provider) needs NASM on Windows.
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      - name: Enable Remote Desktop with Network Level Authentication
+        shell: powershell
+        run: |
+          $server = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+          $tcp = "$server\WinStations\RDP-Tcp"
+          Set-ItemProperty -Path $server -Name fDenyTSConnections -Value 0
+          # UserAuthentication = 1 is Network Level Authentication: only CredSSP clients get a session.
+          Set-ItemProperty -Path $tcp -Name UserAuthentication -Value 1
+          # SecurityLayer = 2 is TLS, the transport CredSSP runs over.
+          Set-ItemProperty -Path $tcp -Name SecurityLayer -Value 2
+          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+          Set-Service TermService -StartupType Automatic
+          Start-Service TermService
+          Get-ItemProperty -Path $tcp | Select-Object UserAuthentication, SecurityLayer, SSLCertificateSHA1Hash | Format-List
+      - name: Create the test user and a Startup shortcut for Notepad
+        shell: powershell
+        run: |
+          # Upper case, digit, lower case and a symbol: the classes the password policy asks for.
+          $password = 'A1!' + [guid]::NewGuid().ToString('N')
+          New-LocalUser -Name 'arc-test' -Password (ConvertTo-SecureString $password -AsPlainText -Force) -PasswordNeverExpires -AccountNeverExpires -Description 'Throwaway account for the live RDP test'
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'arc-test'
+          # The new session opens a maximized Notepad: a white window the test clicks into.
+          $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut('C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\arc-notepad.lnk')
+          $shortcut.TargetPath = "$env:WINDIR\System32\notepad.exe"
+          $shortcut.WindowStyle = 3
+          $shortcut.Save()
+          # Only the test step receives the password; that step replaces it with an empty value.
+          "ARC_TEST_RDP_PASSWORD=$password" | Out-File -FilePath $env:GITHUB_ENV -Encoding ascii -Append
+      - name: Wait for the RDP listener on 127.0.0.1:3389
+        shell: powershell
+        run: |
+          $deadline = (Get-Date).AddSeconds(90)
+          $listening = $false
+          while (-not $listening -and (Get-Date) -lt $deadline) {
+            $client = New-Object Net.Sockets.TcpClient
+            try { $client.Connect('127.0.0.1', 3389); $listening = $true } catch { Start-Sleep -Seconds 2 } finally { $client.Close() }
+          }
+          if (-not $listening) { throw 'Remote Desktop did not start listening on 127.0.0.1:3389' }
+          'Remote Desktop listens on 127.0.0.1:3389'
+      - name: Live RDP test over CredSSP
+        shell: bash
+        env:
+          ARC_TEST_RDP: 127.0.0.1:3389
+          ARC_TEST_RDP_USER: arc-test
+          ARC_TEST_RDP_EXPECT: nla
+          ARC_TEST_RDP_SHOT_DIR: ${{ runner.temp }}/arc-rdp-shots
+          # ironrdp logs the protocol the server selected for the session ("Server confirmed connection").
+          RUST_LOG: ironrdp=info
+        run: |
+          status=0
+          cargo test -p arc-backend-rdp --test live_rdp -- --ignored --nocapture || status=$?
+          # The password is for this step only.
+          echo "ARC_TEST_RDP_PASSWORD=" >> "$GITHUB_ENV"
+          exit "$status"
+      - name: Session screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-rdp-session
+          path: ${{ runner.temp }}/arc-rdp-shots
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Remote Desktop logon events
+        if: always()
+        shell: powershell
+        run: |
+          # RemoteConnectionManager 1149 is a passed network level authentication;
+          # LocalSessionManager 21 is the logon it opened. Security 4625 is a refused
+          # logon, which the wrong-password check of the test must produce.
+          $since = (Get-Date).AddMinutes(-45)
+          foreach ($log in 'Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational', 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational') {
+            Get-WinEvent -FilterHashtable @{ LogName = $log; StartTime = $since } -MaxEvents 20 -ErrorAction SilentlyContinue | Format-List TimeCreated, Id, Message
+          }
+          Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625; StartTime = $since } -MaxEvents 5 -ErrorAction SilentlyContinue | Format-List TimeCreated, Message
+      - name: Remove the Startup shortcut and the test user
+        if: always()
+        shell: powershell
+        run: |
+          Remove-Item -LiteralPath 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\arc-notepad.lnk' -ErrorAction SilentlyContinue
+          Remove-LocalUser -Name 'arc-test' -ErrorAction SilentlyContinue
