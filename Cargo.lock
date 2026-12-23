@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "arc-backend-rdp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-core",
  "async-trait",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "arc-backend-rustdesk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-core",
  "async-trait",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "arc-backend-vnc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "arc-core",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "arc-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-backend-rdp",
  "arc-backend-rustdesk",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "arc-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "getrandom 0.4.4",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "arc-ocr"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph",
  "arc-core",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "arc-policy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "schemars",
  "serde",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "arc-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-core",
  "arc-ocr",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "arc-ssh"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-core",
  "tempfile",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "arc-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-core",
  "base64 0.23.1",
