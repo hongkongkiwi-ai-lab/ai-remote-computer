@@ -7,38 +7,69 @@ pub(crate) const ENC_RAW: i32 = 0;
 pub(crate) const ENC_COPYRECT: i32 = 1;
 pub(crate) const ENC_HEXTILE: i32 = 5;
 pub(crate) const ENC_ZLIB: i32 = 6;
+pub(crate) const ENC_TIGHT: i32 = 7;
 pub(crate) const ENC_ZRLE: i32 = 16;
 pub(crate) const ENC_DESKTOP_SIZE: i32 = -223;
 pub(crate) const ENC_LAST_RECT: i32 = -224;
 pub(crate) const ENC_EXT_DESKTOP_SIZE: i32 = -308;
 pub(crate) const ENC_EXT_CLIPBOARD: i32 = 0xc0a1e5ce_u32 as i32;
 
-/// Offered in preference order: well-compressed encodings first, Raw last.
-pub(crate) const CLIENT_ENCODINGS: [i32; 9] = [
+/// Pixel encodings in the order to prefer them when the `encodings` option names none:
+/// well-compressed encodings first, Raw last.
+pub(crate) const PIXEL_ENCODINGS: [i32; 6] = [
     ENC_ZRLE,
+    ENC_TIGHT,
     ENC_HEXTILE,
     ENC_COPYRECT,
     ENC_ZLIB,
     ENC_RAW,
-    ENC_DESKTOP_SIZE,
-    ENC_EXT_DESKTOP_SIZE,
-    ENC_LAST_RECT,
-    ENC_EXT_CLIPBOARD,
 ];
 
-/// What macOS Screen Sharing gets: it closes the connection on the Extended
-/// Clipboard pseudo-encoding ("text clipboard size out of range"), so the
-/// clipboard stays the classic Latin-1 cut text there.
-pub(crate) const CLIENT_ENCODINGS_APPLE: [i32; 8] = [
-    ENC_ZRLE,
-    ENC_HEXTILE,
-    ENC_COPYRECT,
-    ENC_ZLIB,
-    ENC_RAW,
-    ENC_DESKTOP_SIZE,
-    ENC_EXT_DESKTOP_SIZE,
-    ENC_LAST_RECT,
-];
+/// Reads the `encodings` option: pixel encodings by name, in the order to prefer them.
+pub(crate) fn parse_encodings(value: &str) -> Result<Vec<i32>> {
+    let mut encodings = Vec::new();
+    for name in value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        let encoding = match name.to_ascii_lowercase().as_str() {
+            "zrle" => ENC_ZRLE,
+            "tight" => ENC_TIGHT,
+            "hextile" => ENC_HEXTILE,
+            "copyrect" | "copy" => ENC_COPYRECT,
+            "zlib" => ENC_ZLIB,
+            "raw" => ENC_RAW,
+            other => {
+                return Err(Error::InvalidArgument(format!(
+                    "unknown vnc encoding {other:?} (zrle, tight, hextile, copyrect, zlib or raw)"
+                )));
+            }
+        };
+        if !encodings.contains(&encoding) {
+            encodings.push(encoding);
+        }
+    }
+    if encodings.is_empty() {
+        return Err(Error::InvalidArgument(
+            "vnc option encodings names no encoding (zrle, tight, hextile, copyrect, zlib or raw)"
+                .into(),
+        ));
+    }
+    Ok(encodings)
+}
+
+/// The list `SetEncodings` carries: the pixel encodings, then the pseudo-encodings. `apple`
+/// leaves out the one macOS Screen Sharing closes the connection on ("text clipboard size
+/// out of range"), so the clipboard stays the classic Latin-1 cut text there.
+pub(crate) fn client_encodings(pixel: &[i32], apple: bool) -> Vec<i32> {
+    let mut encodings = pixel.to_vec();
+    encodings.extend([ENC_DESKTOP_SIZE, ENC_EXT_DESKTOP_SIZE, ENC_LAST_RECT]);
+    if !apple {
+        encodings.push(ENC_EXT_CLIPBOARD);
+    }
+    encodings
+}
 
 pub(crate) const MSG_FRAMEBUFFER_UPDATE: u8 = 0;
 pub(crate) const MSG_SET_COLOUR_MAP_ENTRIES: u8 = 1;
@@ -222,6 +253,8 @@ pub struct Reader<R> {
     inner: R,
     /// Bytes handed back by [`Reader::unread`], returned before fresh data.
     pushed_back: Vec<u8>,
+    /// Bytes handed out since the reader was made, for traffic accounting.
+    consumed: u64,
 }
 
 impl<R> Reader<R> {
@@ -229,7 +262,13 @@ impl<R> Reader<R> {
         Self {
             inner,
             pushed_back: Vec::new(),
+            consumed: 0,
         }
+    }
+
+    /// Bytes handed out so far, for traffic accounting.
+    pub fn consumed(&self) -> u64 {
+        self.consumed
     }
 
     /// Makes the next reads return `bytes` before continuing on the stream.
@@ -275,6 +314,7 @@ impl<R: AsyncReadExt + Unpin> Reader<R> {
     }
 
     pub(crate) async fn exact(&mut self, mut buf: &mut [u8]) -> Result<()> {
+        let wanted = buf.len() as u64;
         if !self.pushed_back.is_empty() {
             let n = self.pushed_back.len().min(buf.len());
             let (head, tail) = self.pushed_back.split_at(n);
@@ -283,6 +323,7 @@ impl<R: AsyncReadExt + Unpin> Reader<R> {
             buf = rest;
             self.pushed_back = tail.to_vec();
             if buf.is_empty() {
+                self.consumed += wanted;
                 return Ok(());
             }
         }
@@ -290,7 +331,9 @@ impl<R: AsyncReadExt + Unpin> Reader<R> {
             .read_exact(buf)
             .await
             .map(|_| ())
-            .map_err(Error::from_io)
+            .map_err(Error::from_io)?;
+        self.consumed += wanted;
+        Ok(())
     }
 
     /// Reads `len` bytes into `buf` (clearing it first).
@@ -310,7 +353,7 @@ impl<R: AsyncReadExt + Unpin> Reader<R> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClientMsg {
     SetPixelFormat(PixelFormat),
-    SetEncodings(&'static [i32]),
+    SetEncodings(Vec<i32>),
     UpdateRequest {
         incremental: bool,
         width: u16,
@@ -343,7 +386,7 @@ impl ClientMsg {
                 out.push(MSG_SET_ENCODINGS);
                 out.push(0);
                 out.extend_from_slice(&(encodings.len() as u16).to_be_bytes());
-                for enc in *encodings {
+                for enc in encodings {
                     out.extend_from_slice(&enc.to_be_bytes());
                 }
             }
@@ -466,15 +509,52 @@ mod tests {
     fn apple_servers_are_not_offered_the_extended_clipboard() {
         // macOS Screen Sharing closes the connection on it; the classic cut
         // text and every screen encoding stay.
-        assert!(!CLIENT_ENCODINGS_APPLE.contains(&ENC_EXT_CLIPBOARD));
-        assert!(CLIENT_ENCODINGS.contains(&ENC_EXT_CLIPBOARD));
+        let plain = client_encodings(&PIXEL_ENCODINGS, false);
+        let apple = client_encodings(&PIXEL_ENCODINGS, true);
+        assert!(!apple.contains(&ENC_EXT_CLIPBOARD));
+        assert!(plain.contains(&ENC_EXT_CLIPBOARD));
         assert_eq!(
-            CLIENT_ENCODINGS_APPLE,
-            CLIENT_ENCODINGS
+            apple,
+            plain
                 .iter()
                 .copied()
                 .filter(|encoding| *encoding != ENC_EXT_CLIPBOARD)
-                .collect::<Vec<_>>()[..]
+                .collect::<Vec<_>>()
+        );
+        // The pseudo-encodings follow the pixel encodings whatever their order.
+        assert_eq!(
+            client_encodings(&[ENC_RAW, ENC_TIGHT], false),
+            [
+                ENC_RAW,
+                ENC_TIGHT,
+                ENC_DESKTOP_SIZE,
+                ENC_EXT_DESKTOP_SIZE,
+                ENC_LAST_RECT,
+                ENC_EXT_CLIPBOARD
+            ]
+        );
+    }
+
+    #[test]
+    fn the_encodings_option_names_pixel_encodings_in_order() {
+        assert_eq!(
+            parse_encodings(" tight, Raw ").unwrap(),
+            [ENC_TIGHT, ENC_RAW]
+        );
+        // A name twice is one entry.
+        assert_eq!(parse_encodings("zlib,zlib").unwrap(), [ENC_ZLIB]);
+        let error = parse_encodings("tight,jpeg").unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "unknown vnc encoding \"jpeg\" (zrle, tight, hextile, copyrect, zlib or raw)"
+            ),
+            "{error}"
+        );
+        assert!(
+            parse_encodings("")
+                .unwrap_err()
+                .to_string()
+                .contains("names no encoding")
         );
     }
 }

@@ -15,6 +15,9 @@
 //! run the TLS tests against it; without it they skip. The plain server stays in
 //! `ARC_TEST_VNC`.
 //!
+//! The plain server is x11vnc, which speaks Tight; the `tight` test forces it to
+//! send Tight, Zlib and ZRLE in turn and prints what a full frame costs in each.
+//!
 //! A Mac with Screen Sharing on and "VNC viewers may control screen with
 //! password" switched off is covered by the `macos` tests; they need the macOS
 //! account's user name and password, pick the login with `ARC_TEST_ARD_SECURITY`
@@ -376,6 +379,81 @@ async fn live_vnc_tls_off_is_refused_by_the_tls_only_server() {
     println!("tls=off: {error}");
     assert!(matches!(error, Error::AuthFailed(_)), "{error}");
     assert!(error.to_string().contains("server offers"), "{error}");
+}
+
+/// Tight against the plain fixture, then Zlib and ZRLE on the same screen for comparison.
+/// The `encodings` option leaves the server one encoding at a time, so the traffic counter
+/// shows what that encoding costs, and every full frame is asked for with `refresh()`.
+///
+/// ```sh
+/// ARC_TEST_VNC=127.0.0.1:5901 ARC_TEST_VNC_PASSWORD=vncpass cargo test -p arc-backend-vnc \
+///   --test live_vnc tight -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "needs a VNC server that speaks Tight; see the test documentation"]
+async fn live_vnc_tight_is_what_the_server_sends_and_what_a_frame_costs() {
+    const FRAMES: u64 = 20;
+    let address = std::env::var("ARC_TEST_VNC").expect("set ARC_TEST_VNC=host:port");
+    let password = std::env::var("ARC_TEST_VNC_PASSWORD").unwrap_or_default();
+    let mut cost = Vec::new();
+    for (name, encoding) in [("tight", 7), ("zlib", 6), ("zrle", 16)] {
+        let backend =
+            VncBackend::new(&tls_endpoint(&address, &password, &[("encodings", name)])).unwrap();
+        backend.connect().await.expect("connect");
+        // Only this encoding was advertised, so the first frame came in it.
+        assert_eq!(
+            backend.traffic()[0].0,
+            encoding,
+            "the first frame came in something other than {name}"
+        );
+        // The terminal, the clock and the blue root are drawn shortly after the session
+        // connects; a frame or two later the screen has settled.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut colours = 0;
+        while colours < 3 && tokio::time::Instant::now() < deadline {
+            let frame = backend
+                .refresh(Duration::from_secs(15))
+                .await
+                .expect("refresh");
+            colours = sample_colours(&frame);
+            if colours < 3 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        assert!(
+            colours >= 3,
+            "{name}: the desktop should show a terminal and a clock on a blue root, found {colours} sampled colours"
+        );
+        backend
+            .refresh(Duration::from_secs(15))
+            .await
+            .expect("refresh");
+        let before = backend.traffic()[0];
+        for _ in 0..FRAMES {
+            backend
+                .refresh(Duration::from_secs(15))
+                .await
+                .expect("refresh");
+        }
+        let after = backend.traffic()[0];
+        let rectangles = after.1 - before.1;
+        let bytes = after.2 - before.2;
+        assert_eq!(after.0, encoding, "only {name} was advertised");
+        println!(
+            "{name}: {} bytes per full frame over {FRAMES} frames, {rectangles} rectangles in all, {} bytes per rectangle",
+            bytes / FRAMES,
+            bytes / rectangles.max(1)
+        );
+        cost.push((name, bytes));
+        backend.disconnect().await;
+    }
+    let per_frame =
+        |name: &str| cost.iter().find(|c| c.0 == name).unwrap().1 as f64 / FRAMES as f64;
+    println!(
+        "Tight is {:.2} times ZRLE and {:.2} times Zlib in bytes per full frame",
+        per_frame("tight") / per_frame("zrle"),
+        per_frame("tight") / per_frame("zlib")
+    );
 }
 
 /// macOS Screen Sharing with "VNC viewers may control screen with password"

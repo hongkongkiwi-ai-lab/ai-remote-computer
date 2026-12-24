@@ -40,7 +40,8 @@ use crate::client::VncBackend;
 use crate::rfb::{
     CLIP_ACTION_CAPS, CLIP_ACTION_NOTIFY, CLIP_ACTION_PROVIDE, CLIP_ACTION_REQUEST,
     CLIP_FORMAT_TEXT, ENC_COPYRECT, ENC_DESKTOP_SIZE, ENC_EXT_CLIPBOARD, ENC_EXT_DESKTOP_SIZE,
-    ENC_HEXTILE, ENC_LAST_RECT, ENC_RAW, ENC_ZLIB, ENC_ZRLE, MASK_LEFT, MASK_RIGHT, MASK_WHEEL_UP,
+    ENC_HEXTILE, ENC_LAST_RECT, ENC_RAW, ENC_TIGHT, ENC_ZLIB, ENC_ZRLE, MASK_LEFT, MASK_RIGHT,
+    MASK_WHEEL_UP,
 };
 
 const W: u16 = 8;
@@ -265,6 +266,177 @@ fn length_prefixed(data: &[u8]) -> Vec<u8> {
     let mut out = (data.len() as u32).to_be_bytes().to_vec();
     out.extend_from_slice(data);
     out
+}
+
+const TIGHT_COPY: u8 = 0;
+const TIGHT_PALETTE: u8 = 1;
+const TIGHT_GRADIENT: u8 = 2;
+
+/// A small Tight encoder for the tests, written from the registry's description of the
+/// encoding and independent of the decoder. It keeps four deflate streams as a server does;
+/// a pixel is `R, G, B`.
+struct TightEncoder {
+    streams: [Option<ZlibEncoder<Vec<u8>>>; 4],
+}
+
+impl TightEncoder {
+    fn new() -> Self {
+        Self {
+            streams: [None, None, None, None],
+        }
+    }
+
+    /// A rectangle of one colour.
+    fn fill(&self, colour: [u8; 3]) -> Vec<u8> {
+        let mut out = vec![0x80];
+        out.extend(colour);
+        out
+    }
+
+    /// A rectangle of rows `width` pixels wide, sent through `filter` on zlib stream `stream`.
+    /// `reset` sets that stream's reset bit for the decoder and starts the encoder's over.
+    fn rectangle(
+        &mut self,
+        pixels: &[u8],
+        width: usize,
+        filter: u8,
+        stream: usize,
+        reset: bool,
+    ) -> Vec<u8> {
+        let mut out = vec![(stream as u8) << 4 | if filter != TIGHT_COPY { 0x40 } else { 0 }];
+        if reset {
+            out[0] |= 1 << stream;
+        }
+        if filter != TIGHT_COPY {
+            out.push(filter);
+        }
+        let data = match filter {
+            TIGHT_PALETTE => {
+                let (palette, indices) = tight_palette(pixels, width);
+                out.push(palette.len() as u8 - 1);
+                for colour in &palette {
+                    out.extend(colour);
+                }
+                indices
+            }
+            TIGHT_GRADIENT => tight_gradient(pixels, width),
+            _ => pixels.to_vec(),
+        };
+        if reset {
+            self.streams[stream] = None;
+        }
+        // Under twelve bytes the filtered data is sent as it is.
+        if data.len() < 12 {
+            out.extend(data);
+            return out;
+        }
+        let encoder = self.streams[stream]
+            .get_or_insert_with(|| ZlibEncoder::new(Vec::new(), Compression::default()));
+        encoder.write_all(&data).unwrap();
+        encoder.flush().unwrap();
+        let chunk = std::mem::take(encoder.get_mut());
+        out.extend(tight_length(chunk.len()));
+        out.extend(chunk);
+        out
+    }
+}
+
+/// The length before compressed data: seven bits per byte, a set top bit meaning one more.
+fn tight_length(mut len: usize) -> Vec<u8> {
+    let mut out = vec![(len & 0x7f) as u8];
+    len >>= 7;
+    if len > 0 {
+        out[0] |= 0x80;
+        out.push((len & 0x7f) as u8);
+        len >>= 7;
+        if len > 0 {
+            out[1] |= 0x80;
+            out.push(len as u8);
+        }
+    }
+    out
+}
+
+fn tight_colour(pixels: &[u8], n: usize) -> [u8; 3] {
+    let pixel = &pixels[n * 3..n * 3 + 3];
+    [pixel[0], pixel[1], pixel[2]]
+}
+
+/// The palette of a rectangle, in order of first appearance, and the indices into it: one
+/// bit per pixel for two colours, else one byte.
+fn tight_palette(pixels: &[u8], width: usize) -> (Vec<[u8; 3]>, Vec<u8>) {
+    let count = pixels.len() / 3;
+    let mut colours: Vec<[u8; 3]> = Vec::new();
+    for n in 0..count {
+        let colour = tight_colour(pixels, n);
+        if !colours.contains(&colour) {
+            colours.push(colour);
+        }
+    }
+    let indices = if colours.len() == 2 {
+        // The leftmost pixel is the top bit, and each row starts on a byte.
+        let row_bytes = width.div_ceil(8);
+        let mut bits = vec![0u8; row_bytes * (count / width)];
+        for n in 0..count {
+            if colours[1] == tight_colour(pixels, n) {
+                let (row, column) = (n / width, n % width);
+                bits[row * row_bytes + column / 8] |= 1 << (7 - column % 8);
+            }
+        }
+        bits
+    } else {
+        (0..count)
+            .map(|n| {
+                colours
+                    .iter()
+                    .position(|colour| *colour == tight_colour(pixels, n))
+                    .unwrap() as u8
+            })
+            .collect()
+    };
+    (colours, indices)
+}
+
+/// Each pixel's difference from its prediction: the pixel to the left plus the one above,
+/// less the one above-left, with zeros outside the rectangle, clamped.
+fn tight_gradient(pixels: &[u8], width: usize) -> Vec<u8> {
+    let count = pixels.len() / 3;
+    let mut out = Vec::with_capacity(pixels.len());
+    for n in 0..count {
+        let (x, y) = (n % width, n / width);
+        for c in 0..3 {
+            let at = |x: usize, y: usize| i16::from(pixels[(y * width + x) * 3 + c]);
+            let predicted = match (x, y) {
+                (0, 0) => 0,
+                (0, _) => at(x, y - 1),
+                (_, 0) => at(x - 1, y),
+                _ => (at(x - 1, y) + at(x, y - 1) - at(x - 1, y - 1)).clamp(0, 255),
+            };
+            out.push((i16::from(pixels[n * 3 + c]) - predicted) as u8);
+        }
+    }
+    out
+}
+
+/// Row `y` of a picture eight pixels wide, with something different in every pixel, so
+/// that copy and gradient data do not shrink to nothing.
+fn tight_row(y: usize) -> Vec<u8> {
+    (0..8)
+        .flat_map(|x| {
+            [
+                (x * 29 + y * 7) as u8,
+                (y * 53 + x * 3) as u8,
+                (200 - x * 11 - y * 5) as u8,
+            ]
+        })
+        .collect()
+}
+
+/// Eight pixels in two alternating colours.
+fn tight_checker() -> Vec<u8> {
+    (0..8)
+        .flat_map(|x| if x % 2 == 0 { [0, 0, 255] } else { [255, 0, 0] })
+        .collect()
 }
 
 async fn start(config: ServerConfig) -> MockServer {
@@ -1039,6 +1211,7 @@ async fn connects_without_auth_and_receives_the_first_full_frame() {
     let log = server.log();
     assert!(log.contains(&Logged::Encodings(vec![
         ENC_ZRLE,
+        ENC_TIGHT,
         ENC_HEXTILE,
         ENC_COPYRECT,
         ENC_ZLIB,
@@ -2146,6 +2319,199 @@ async fn apple_logins_need_an_account() {
     assert!(
         error.contains(
             "the server requires Apple SRP authentication but the device has no password"
+        ),
+        "{error}"
+    );
+}
+
+/// Checks that the published frame shows `rows`, one eight-pixel row of `R, G, B` per index.
+fn assert_rows(frame: &Frame, rows: &[Vec<u8>]) {
+    for (y, row) in rows.iter().enumerate() {
+        for x in 0..8 {
+            assert_eq!(
+                pixel(frame, x as u32, y as u32),
+                [row[x * 3], row[x * 3 + 1], row[x * 3 + 2]],
+                "pixel {x},{y}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn tight_rectangles_decode_through_every_stream_and_filter() {
+    let server = start(ServerConfig {
+        security: vec![1],
+        ..ServerConfig::default()
+    })
+    .await;
+    let mut encoder = TightEncoder::new();
+    let backend = connect(&server, None, None).await;
+    // The first frame came as Raw: 128 bytes of pixels and a 12-byte rectangle header.
+    assert_eq!(backend.traffic(), [(ENC_RAW, 1, 140)]);
+    // Traffic is listed in the client's order of preference, where Tight comes before Raw.
+
+    // One frame in four rectangles, a row each: every filter, and three of the four streams.
+    let rows: Vec<Vec<u8>> = (0..4).map(tight_row).collect();
+    let data = [
+        encoder.rectangle(&rows[0], 8, TIGHT_COPY, 0, false),
+        encoder.rectangle(&tight_checker(), 8, TIGHT_PALETTE, 1, false),
+        encoder.rectangle(&rows[2], 8, TIGHT_GRADIENT, 2, false),
+        encoder.fill([9, 8, 7]),
+    ];
+    let bytes: u64 = data.iter().map(|data| data.len() as u64 + 12).sum();
+
+    server.send(Script::Rects(vec![
+        rect(0, 0, 8, 1, ENC_TIGHT, data[0].clone()),
+        rect(0, 1, 8, 1, ENC_TIGHT, data[1].clone()),
+        rect(0, 2, 8, 1, ENC_TIGHT, data[2].clone()),
+        rect(0, 3, 8, 1, ENC_TIGHT, data[3].clone()),
+    ]));
+    let generation = backend.frame().unwrap().generation;
+    let frame = backend
+        .frame_after(generation, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let frame = match frame {
+        Some(frame) => frame,
+        None => panic!("update delivered: {:?}", backend.last_error()),
+    };
+    assert_rows(
+        &frame,
+        &[
+            rows[0].clone(),
+            tight_checker(),
+            rows[2].clone(),
+            [9, 8, 7].repeat(8),
+        ],
+    );
+    assert_eq!(
+        backend.traffic(),
+        [(ENC_TIGHT, 4, bytes), (ENC_RAW, 1, 140)]
+    );
+
+    // Another frame: stream 0 is reset first, stream 1 gets its first zlib chunk, stream 2
+    // is left alone and stream 3 is used for the first time.
+    let next: Vec<Vec<u8>> = (4..8).map(tight_row).collect();
+    let palette = next[2].clone();
+    let data = [
+        encoder.rectangle(&next[0], 8, TIGHT_COPY, 0, true),
+        encoder.rectangle(&next[1], 8, TIGHT_COPY, 1, false),
+        encoder.rectangle(&palette, 8, TIGHT_PALETTE, 2, false),
+        encoder.rectangle(&next[3], 8, TIGHT_GRADIENT, 3, false),
+    ];
+    let more: u64 = data.iter().map(|data| data.len() as u64 + 12).sum();
+    server.send(Script::Rects(vec![
+        rect(0, 0, 8, 1, ENC_TIGHT, data[0].clone()),
+        rect(0, 1, 8, 1, ENC_TIGHT, data[1].clone()),
+        rect(0, 2, 8, 1, ENC_TIGHT, data[2].clone()),
+        rect(0, 3, 8, 1, ENC_TIGHT, data[3].clone()),
+    ]));
+    let generation = backend.frame().unwrap().generation;
+    let frame = backend
+        .frame_after(generation, Duration::from_secs(5))
+        .await
+        .unwrap()
+        .expect("update delivered");
+    assert_rows(&frame, &next);
+    assert_eq!(
+        backend.traffic(),
+        [(ENC_TIGHT, 8, bytes + more), (ENC_RAW, 1, 140)]
+    );
+    backend.disconnect().await;
+}
+
+#[tokio::test]
+async fn broken_tight_rectangles_end_the_session_with_a_reason() {
+    let chunk = TightEncoder::new().rectangle(&[1u8; 12], 2, TIGHT_COPY, 0, false);
+    let mut lying = chunk.clone();
+    lying[2] += 1;
+    lying.push(0xff);
+    for (data, size, reason) in [
+        // More colours in the palette than the rectangle has pixels.
+        (
+            vec![0x40, 1, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1],
+            (2, 1),
+            "Tight palette of 3 colours in a 2x1 rectangle",
+        ),
+        // JPEG, which this client never asks a quality level for.
+        (vec![0x90, 0], (2, 2), "JPEG in a Tight rectangle"),
+        // A compressed length that does not match its chunk.
+        (lying, (2, 2), "Tight zlib stream 0 is corrupt"),
+    ] {
+        let server = start(ServerConfig {
+            security: vec![1],
+            ..ServerConfig::default()
+        })
+        .await;
+        let backend = connect(&server, None, None).await;
+        server.send(Script::Bytes(update(&[rect(
+            0, 0, size.0, size.1, ENC_TIGHT, data,
+        )])));
+        tokio::time::timeout(Duration::from_secs(5), backend.wait_until_closed())
+            .await
+            .expect("closes");
+        let error = backend.last_error().expect("an error").to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+
+    // Truncated input: the rectangle promises 127 compressed bytes, and the wire ends.
+    let server = start(ServerConfig {
+        security: vec![1],
+        ..ServerConfig::default()
+    })
+    .await;
+    let backend = connect(&server, None, None).await;
+    server.send(Script::Bytes(update(&[rect(
+        0,
+        0,
+        2,
+        2,
+        ENC_TIGHT,
+        vec![0x40, 0, 80],
+    )])));
+    server.send(Script::Close);
+    tokio::time::timeout(Duration::from_secs(5), backend.wait_until_closed())
+        .await
+        .expect("closes");
+    assert!(
+        matches!(backend.last_error(), Some(Error::ConnectionClosed(_))),
+        "{:?}",
+        backend.last_error()
+    );
+}
+
+#[tokio::test]
+async fn the_encodings_option_decides_what_is_advertised() {
+    let server = start(ServerConfig {
+        security: vec![1],
+        ..ServerConfig::default()
+    })
+    .await;
+    let mut device = endpoint(&server, None, None);
+    device
+        .options
+        .insert("encodings".into(), "tight, raw".into());
+    let backend = VncBackend::new(&device).unwrap();
+    backend.connect().await.expect("connect");
+    assert_eq!(
+        server.log()[0],
+        Logged::Encodings(vec![
+            ENC_TIGHT,
+            ENC_RAW,
+            ENC_DESKTOP_SIZE,
+            ENC_EXT_DESKTOP_SIZE,
+            ENC_LAST_RECT,
+            ENC_EXT_CLIPBOARD,
+        ])
+    );
+    backend.disconnect().await;
+    let error = VncBackend::new(&with(device, "encodings", "jpeg"))
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(
+        error.contains(
+            "unknown vnc encoding \"jpeg\" (zrle, tight, hextile, copyrect, zlib or raw)"
         ),
         "{error}"
     );
