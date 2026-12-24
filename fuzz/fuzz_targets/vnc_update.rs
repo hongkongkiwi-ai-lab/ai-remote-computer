@@ -1,6 +1,6 @@
 #![no_main]
 
-use arc_backend_vnc::client::{Scratch, ZlibStreams};
+use arc_backend_vnc::client::{Scratch, Traffic, ZlibStreams};
 use arc_backend_vnc::rfb::Reader;
 use arc_fuzz::{block_on, framebuffer, reset_framebuffer, vnc_session};
 use libfuzzer_sys::fuzz_target;
@@ -17,14 +17,16 @@ fuzz_target!(|data: &[u8]| {
     if reset_framebuffer(shared, width, height).is_none() {
         return;
     }
-    let mut streams = ZlibStreams {
-        zlib: None,
-        zrle: None,
-    };
+    let mut streams = ZlibStreams::default();
     let mut scratch = Scratch {
         rect: Vec::new(),
         wire: Vec::new(),
         plain: Vec::new(),
     };
-    let _ = block_on(shared.handle_update(&mut Reader::new(payload), &mut streams, &mut scratch));
+    let _ = block_on(shared.handle_update(
+        &mut Reader::new(payload),
+        &mut streams,
+        &mut scratch,
+        &Traffic::default(),
+    ));
 });

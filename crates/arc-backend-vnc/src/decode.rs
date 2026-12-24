@@ -55,6 +55,32 @@ impl<'a> RectSink<'a> {
         }
     }
 
+    /// The rectangle's size in pixels.
+    pub(crate) fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    /// Writes one pixel given as RGBA, for a decoder that converts its pixels itself.
+    #[inline]
+    pub(crate) fn set_rgba(&mut self, x: usize, y: usize, rgba: [u8; 4]) {
+        if let Some(i) = self.offset(x, y) {
+            self.out[i..i + 4].copy_from_slice(&rgba);
+        }
+    }
+
+    /// Fills `w x h` pixels with one RGBA colour, clipped to the rectangle.
+    pub(crate) fn fill_rgba(&mut self, x: usize, y: usize, w: usize, h: usize, rgba: [u8; 4]) {
+        let x1 = (x + w).min(self.width);
+        let y1 = (y + h).min(self.height);
+        for row in y..y1 {
+            for col in x..x1 {
+                if let Some(i) = self.offset(col, row) {
+                    self.out[i..i + 4].copy_from_slice(&rgba);
+                }
+            }
+        }
+    }
+
     /// Fills `w x h` pixels, clipped to the rectangle.
     pub(crate) fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, pixel: &[u8]) {
         let rgba = CLIENT_FORMAT.to_rgba(pixel);

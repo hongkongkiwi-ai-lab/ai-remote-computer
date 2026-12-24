@@ -1,7 +1,7 @@
 //! Pure-Rust VNC client (RFB 3.3 / 3.7 / 3.8, RFC 6143) used for both `vnc`
 //! and `ard` (macOS Screen Sharing) devices.
 //!
-//! Encodings: Raw, CopyRect, Hextile, Zlib and ZRLE, plus the DesktopSize,
+//! Encodings: Raw, CopyRect, Hextile, Zlib, Tight (without JPEG) and ZRLE, plus the DesktopSize,
 //! ExtendedDesktopSize, LastRect and ExtendedClipboard pseudo-encodings.
 //! Authentication: None, VNC Authentication (DES) and Apple's logins for macOS Screen
 //! Sharing, the Diffie-Hellman "ARD" scheme (security type 30), the RSA envelope (33) and
@@ -18,6 +18,8 @@ pub mod decode;
 mod keysym;
 #[doc(hidden)]
 pub mod rfb;
+#[doc(hidden)]
+pub mod tight;
 mod tls;
 
 #[cfg(test)]

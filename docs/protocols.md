@@ -9,6 +9,7 @@ Both speak RFB (RFC 6143). The client accepts server versions 3.3, 3.7 and 3.8
 | Encoding | Support |
 |---|---|
 | ZRLE (16) | raw, solid, packed palette, plain RLE and palette RLE tiles |
+| Tight (7) | copy, palette and gradient filters on four zlib streams, without JPEG; fill; stream resets |
 | Hextile (5) | all sub-encodings including coloured sub-rectangles |
 | CopyRect (1) | overlap-safe copy |
 | Zlib (6) | raw pixels in a per-connection zlib stream |
@@ -30,7 +31,7 @@ sub-types) cannot be established: servers run it on anonymous Diffie-Hellman,
 which the TLS library does not negotiate, so `tls=auto` falls back to a plain
 connection and `tls=required` fails.
 
-Not implemented: Tight, TightPNG, ZRLE filters, RSA-AES (security types 5, 6,
+Not implemented: TightPNG, ZRLE filters, RSA-AES (security types 5, 6,
 13 and their 256-bit forms), cursor pseudo-encoding (the cursor is drawn by
 the server or absent). A server that offers none of the types the device accepts
 fails with "server offers ... but this device is configured for ..."; a
@@ -66,6 +67,8 @@ written `vncauth`, `vnc-auth` or `password`), `ard` (also `dh`, `mac` or
   refuses any path that cannot check it. The session then runs in the clear
   as after type 30: Apple's encrypted record layer (`SetEncryption`) is not
   implemented.
+
+Pixel encodings are offered in the order of the table, which is the client's order of preference, followed by the pseudo-encodings. The `encodings` option names fewer of them or another order (`encodings=tight`, `encodings=zlib,zrle`); unknown names are an invalid argument. Tight is advertised without a JPEG quality level (-23 to -32) and without "Tight without zlib" (-317), so a server that follows the registry sends no JPEG and no uncompressed basic data; both are refused. Its four zlib streams keep their 32 KiB windows for the session, about 170 KiB in all. On the x11vnc fixture ZRLE took 221 to 262 bytes per full frame, Tight 4,495 to 4,660 and Zlib 12,725 to 13,509, so ZRLE stays first and Tight comes before Zlib. `VncBackend::traffic()` reports the rectangles and bytes the server sent per encoding.
 
 Update requests: exactly one incremental request is kept outstanding so the
 server pushes changes; `refresh()` sends a non-incremental request and waits for

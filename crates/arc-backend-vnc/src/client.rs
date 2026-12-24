@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -28,13 +29,14 @@ use crate::auth::{self, Authentication, RfbVersion, SecurityPreference};
 use crate::decode::{self, RectSink};
 use crate::keysym;
 use crate::rfb::{
-    CLIENT_ENCODINGS, CLIENT_ENCODINGS_APPLE, CLIENT_FORMAT, CLIP_ACTION_CAPS, CLIP_ACTION_NOTIFY,
-    CLIP_ACTION_PROVIDE, CLIP_ACTION_REQUEST, CLIP_FORMAT_TEXT, ClientMsg, ENC_COPYRECT,
-    ENC_DESKTOP_SIZE, ENC_EXT_DESKTOP_SIZE, ENC_HEXTILE, ENC_LAST_RECT, ENC_RAW, ENC_ZLIB,
-    ENC_ZRLE, MASK_LEFT, MASK_MIDDLE, MASK_RIGHT, MASK_WHEEL_DOWN, MASK_WHEEL_LEFT,
-    MASK_WHEEL_RIGHT, MASK_WHEEL_UP, MAX_FRAMEBUFFER_PIXELS, MSG_BELL, MSG_FRAMEBUFFER_UPDATE,
-    MSG_SERVER_CUT_TEXT, MSG_SET_COLOUR_MAP_ENTRIES, PixelFormat, Reader,
+    CLIENT_FORMAT, CLIP_ACTION_CAPS, CLIP_ACTION_NOTIFY, CLIP_ACTION_PROVIDE, CLIP_ACTION_REQUEST,
+    CLIP_FORMAT_TEXT, ClientMsg, ENC_COPYRECT, ENC_DESKTOP_SIZE, ENC_EXT_DESKTOP_SIZE, ENC_HEXTILE,
+    ENC_LAST_RECT, ENC_RAW, ENC_TIGHT, ENC_ZLIB, ENC_ZRLE, MASK_LEFT, MASK_MIDDLE, MASK_RIGHT,
+    MASK_WHEEL_DOWN, MASK_WHEEL_LEFT, MASK_WHEEL_RIGHT, MASK_WHEEL_UP, MAX_FRAMEBUFFER_PIXELS,
+    MSG_BELL, MSG_FRAMEBUFFER_UPDATE, MSG_SERVER_CUT_TEXT, MSG_SET_COLOUR_MAP_ENTRIES,
+    PIXEL_ENCODINGS, PixelFormat, Reader, client_encodings, parse_encodings,
 };
+use crate::tight::Tight;
 use crate::tls;
 
 /// Longest wait for the remote to deliver a complete frame after a request.
@@ -286,6 +288,7 @@ impl Shared {
         reader: &mut Reader<R>,
         streams: &mut ZlibStreams,
         scratch: &mut Scratch,
+        traffic: &Traffic,
     ) -> Result<()> {
         let _padding = reader.u8().await?;
         let count = reader.u16().await?;
@@ -293,6 +296,7 @@ impl Shared {
         let mut changed = false;
         let mut resized = false;
         for _ in 0..count {
+            let start = reader.consumed();
             let x = usize::from(reader.u16().await?);
             let y = usize::from(reader.u16().await?);
             let width = usize::from(reader.u16().await?);
@@ -382,12 +386,25 @@ impl Shared {
                     }
                     self.blit(x, y, width, height, &scratch.rect)?;
                 }
+                ENC_TIGHT => {
+                    scratch.rect.resize(expected, 0);
+                    streams
+                        .tight
+                        .decode(
+                            reader,
+                            &mut RectSink::new(&mut scratch.rect, width, height, CLIENT_FORMAT)?,
+                            CLIENT_FORMAT,
+                        )
+                        .await?;
+                    self.blit(x, y, width, height, &scratch.rect)?;
+                }
                 other => {
                     return Err(Error::Protocol(format!(
                         "server sent encoding {other}, which the client did not request"
                     )));
                 }
             }
+            traffic.record(encoding, reader.consumed() - start);
             area += (width * height) as u64;
             changed = true;
         }
@@ -542,9 +559,54 @@ fn inflate(
     Ok(())
 }
 
+#[derive(Default)]
 pub struct ZlibStreams {
     pub zlib: Option<Decompress>,
     pub zrle: Option<Decompress>,
+    pub tight: Tight,
+}
+
+/// What the server sent on the connection, per pixel encoding: how many rectangles, and how
+/// many bytes they took on the wire, rectangle headers included.
+#[derive(Debug, Default)]
+pub struct Traffic {
+    rectangles: [AtomicU64; PIXEL_ENCODINGS.len()],
+    bytes: [AtomicU64; PIXEL_ENCODINGS.len()],
+}
+
+impl Traffic {
+    fn reset(&self) {
+        for slot in 0..PIXEL_ENCODINGS.len() {
+            self.rectangles[slot].store(0, Ordering::Relaxed);
+            self.bytes[slot].store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn record(&self, encoding: i32, bytes: u64) {
+        if let Some(slot) = PIXEL_ENCODINGS.iter().position(|&known| known == encoding) {
+            self.rectangles[slot].fetch_add(1, Ordering::Relaxed);
+            self.bytes[slot].fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// `(encoding number, rectangles, bytes)` for each encoding the server used, in the
+    /// client's order of preference.
+    fn entries(&self) -> Vec<(i32, u64, u64)> {
+        PIXEL_ENCODINGS
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, &encoding)| {
+                let rectangles = self.rectangles[slot].load(Ordering::Relaxed);
+                (rectangles > 0).then(|| {
+                    (
+                        encoding,
+                        rectangles,
+                        self.bytes[slot].load(Ordering::Relaxed),
+                    )
+                })
+            })
+            .collect()
+    }
 }
 
 pub struct Scratch {
@@ -556,11 +618,9 @@ pub struct Scratch {
 async fn read_messages<R: AsyncReadExt + Unpin>(
     reader: &mut Reader<R>,
     shared: &Shared,
+    traffic: &Traffic,
 ) -> Result<()> {
-    let mut streams = ZlibStreams {
-        zlib: None,
-        zrle: None,
-    };
+    let mut streams = ZlibStreams::default();
     let mut scratch = Scratch {
         rect: Vec::new(),
         wire: Vec::new(),
@@ -570,7 +630,7 @@ async fn read_messages<R: AsyncReadExt + Unpin>(
         match reader.u8().await? {
             MSG_FRAMEBUFFER_UPDATE => {
                 shared
-                    .handle_update(reader, &mut streams, &mut scratch)
+                    .handle_update(reader, &mut streams, &mut scratch, traffic)
                     .await?
             }
             MSG_SET_COLOUR_MAP_ENTRIES => {
@@ -592,8 +652,12 @@ async fn read_messages<R: AsyncReadExt + Unpin>(
     }
 }
 
-async fn reader_loop<R: AsyncReadExt + Unpin>(mut reader: Reader<R>, shared: Arc<Shared>) {
-    let outcome = read_messages(&mut reader, &shared).await;
+async fn reader_loop<R: AsyncReadExt + Unpin>(
+    mut reader: Reader<R>,
+    shared: Arc<Shared>,
+    traffic: Arc<Traffic>,
+) {
+    let outcome = read_messages(&mut reader, &shared, &traffic).await;
     let error = outcome
         .err()
         .unwrap_or_else(|| Error::ConnectionClosed("VNC session ended".into()));
@@ -617,9 +681,12 @@ pub struct VncBackend {
     protocol: Protocol,
     tls: tls::Settings,
     authentication: Authentication,
+    /// Pixel encodings to offer, in the order to prefer them.
+    encodings: Vec<i32>,
     username: Option<String>,
     password: Option<SecretString>,
     shared: Arc<Shared>,
+    traffic: Arc<Traffic>,
     reader_task: AsyncMutex<Option<JoinHandle<()>>>,
     pressed: Mutex<Pressed>,
     description: Mutex<String>,
@@ -631,6 +698,10 @@ impl VncBackend {
         let port = endpoint
             .effective_port()
             .ok_or_else(|| Error::InvalidArgument("vnc devices need a port".into()))?;
+        let encodings = match endpoint.option("encodings") {
+            Some(value) => parse_encodings(value)?,
+            None => PIXEL_ENCODINGS.to_vec(),
+        };
         let security = match endpoint.option("security") {
             Some(value) => SecurityPreference::parse(value)?,
             None => SecurityPreference::Auto,
@@ -671,6 +742,7 @@ impl VncBackend {
                 preference: security,
                 rsa_pin,
             },
+            encodings,
             username: endpoint.username.clone(),
             password: endpoint.password.clone(),
             shared: Arc::new(Shared {
@@ -691,6 +763,7 @@ impl VncBackend {
                 clipboard_caps: Mutex::new(ClipboardCaps::default()),
                 writer: AsyncMutex::new(None),
             }),
+            traffic: Arc::new(Traffic::default()),
             reader_task: AsyncMutex::new(None),
             pressed: Mutex::new(Pressed {
                 keys: HashSet::new(),
@@ -701,6 +774,13 @@ impl VncBackend {
             }),
             description: Mutex::new(String::new()),
         })
+    }
+
+    /// What the server sent on this connection, per pixel encoding: `(encoding number,
+    /// rectangles, bytes on the wire)`, in the client's order of preference. Cleared when the
+    /// backend connects again.
+    pub fn traffic(&self) -> Vec<(i32, u64, u64)> {
+        self.traffic.entries()
     }
 
     async fn teardown(&self) {
@@ -796,6 +876,7 @@ impl VncBackend {
 
     async fn connect_once(&self) -> Result<()> {
         self.teardown().await;
+        self.traffic.reset();
         let _ = self.shared.closed.send_replace(None);
         let connected = self.connect_handshake().await?;
         let Connected {
@@ -837,17 +918,17 @@ impl VncBackend {
         let apple = self.protocol == Protocol::Ard;
         let mut setup = vec![
             ClientMsg::SetPixelFormat(CLIENT_FORMAT),
-            ClientMsg::SetEncodings(if apple {
-                &CLIENT_ENCODINGS_APPLE
-            } else {
-                &CLIENT_ENCODINGS
-            }),
+            ClientMsg::SetEncodings(client_encodings(&self.encodings, apple)),
         ];
         if !apple {
             setup.push(ClientMsg::CutTextExtended(clipboard_caps_payload()));
         }
         self.shared.send_many(&setup).await?;
-        let task = tokio::spawn(reader_loop(reader, self.shared.clone()));
+        let task = tokio::spawn(reader_loop(
+            reader,
+            self.shared.clone(),
+            self.traffic.clone(),
+        ));
         *self.reader_task.lock().await = Some(task);
         let baseline = self.shared.request_full().await?;
         self.shared.wait_full(baseline, FRAME_TIMEOUT).await
