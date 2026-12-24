@@ -1,10 +1,12 @@
 //! Shared state: device store, policy and sessions, attributed to agents.
 //!
 //! Each session can carry an SSH companion for its device (options `ssh` and
-//! `ssh_options`): it provides `terminal` and file transfers, and for VNC
-//! devices the display connection itself runs through its tunnel.
+//! `ssh_options`): it provides `terminal` and file transfers, and for VNC,
+//! Screen Sharing and RDP devices the display connection itself runs through
+//! its tunnel.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,12 +16,12 @@ use arc_core::backend::Endpoint;
 use arc_core::coords::Rect;
 use arc_core::error::{Error, Result};
 use arc_core::{Frame, SessionHandle, SessionManager, StepRecord};
-use arc_ocr::{OcrEngine, center, draw_marks, find};
+use arc_ocr::{OcrEngine, TextBox, center, draw_marks, find};
 use arc_policy::{Capability, Policy};
 use arc_ssh::{CommandOutput, Direction, FileTransfer, SshSession, SshTarget, Tunnel};
 use arc_store::{DeviceStore, DeviceSummary};
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::approval::{ApprovalQuestion, Refusal, ask_blocking};
@@ -51,7 +53,7 @@ struct SessionMeta {
 }
 
 /// One located word or phrase, in frame pixels.
-#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TextMatch {
     pub text: String,
     /// 0.0..=1.0, as reported by the OCR engine.
@@ -78,6 +80,88 @@ pub struct TextMatches {
 pub struct FoundText {
     pub frame: Frame,
     pub matches: TextMatches,
+}
+
+/// Postconditions checked after `input` or `click_text`, once the action ran.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct Expectation {
+    /// Wait until OCR sees this text on screen.
+    pub text: Option<String>,
+    /// Wait until OCR no longer sees this text on screen.
+    pub absent: Option<String>,
+    /// Match a whole word or phrase instead of a substring.
+    pub exact: Option<bool>,
+    /// Require at least this fraction (0-1) of the screen to have changed.
+    pub min_change_ratio: Option<f64>,
+    /// Seconds to wait for `text` and `absent` (default 10, at most 300).
+    pub timeout_s: Option<f64>,
+}
+
+impl Expectation {
+    /// Rejects an empty expectation or non-finite thresholds before any input runs.
+    pub fn validate(&self) -> Result<()> {
+        if self.text.is_none() && self.absent.is_none() && self.min_change_ratio.is_none() {
+            return Err(Error::InvalidArgument(
+                "expect needs at least one of text, absent or min_change_ratio".into(),
+            ));
+        }
+        for (name, value) in [("text", &self.text), ("absent", &self.absent)] {
+            if let Some(value) = value
+                && value.trim().is_empty()
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "expect.{name} must not be empty"
+                )));
+            }
+        }
+        if let Some(ratio) = self.min_change_ratio
+            && (!ratio.is_finite() || !(0.0..=1.0).contains(&ratio))
+        {
+            return Err(Error::InvalidArgument(
+                "expect.min_change_ratio must be between 0 and 1".into(),
+            ));
+        }
+        if let Some(timeout) = self.timeout_s
+            && (!timeout.is_finite() || timeout < 0.0)
+        {
+            return Err(Error::InvalidArgument(
+                "expect.timeout_s must be 0 or more".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What the postconditions of an action found.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ExpectationReport {
+    pub passed: bool,
+    pub elapsed_ms: u64,
+    /// Matches for the text or absent check that ran, if any.
+    pub matches: Vec<TextMatch>,
+    /// Which condition did not hold; `None` when `passed`.
+    pub failure: Option<String>,
+}
+
+/// All text on the screen, grouped into lines, without an image.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct DigestLine {
+    pub text: String,
+    pub confidence: f32,
+    pub rect: Rect,
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct ScreenDigest {
+    pub generation: u64,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    /// The lines joined by newlines, reading order.
+    pub text: String,
+    pub lines: Vec<DigestLine>,
 }
 
 /// What a wait for a screen change found.
@@ -107,7 +191,21 @@ pub struct App {
     pub ocr: Option<Arc<dyn OcrEngine>>,
     pub audit: Option<Arc<AuditLog>>,
     meta: Arc<Mutex<HashMap<String, SessionMeta>>>,
+    idempotency: IdempotencyCache,
 }
+
+/// One completed idempotent result and when it finished.
+struct CachedResult {
+    at: Instant,
+    value: Value,
+}
+
+type IdempotencySlot = Arc<tokio::sync::Mutex<Option<CachedResult>>>;
+type IdempotencyCache = Arc<Mutex<HashMap<String, IdempotencySlot>>>;
+
+/// Idempotent results kept per agent, action, target and key.
+const IDEMPOTENCY_CAP: usize = 64;
+const IDEMPOTENCY_TTL: Duration = Duration::from_secs(600);
 
 impl App {
     pub fn new(
@@ -124,6 +222,7 @@ impl App {
             ocr: None,
             audit: None,
             meta: Arc::new(Mutex::new(HashMap::new())),
+            idempotency: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -226,6 +325,97 @@ impl App {
             .map_err(|_| Error::Backend("session metadata lock poisoned".into()))
     }
 
+    fn idempotency_slot(&self, key: String) -> Result<IdempotencySlot> {
+        let mut map = self
+            .idempotency
+            .lock()
+            .map_err(|_| Error::Backend("idempotency cache lock poisoned".into()))?;
+        let now = Instant::now();
+        let stale: Vec<String> = map
+            .iter()
+            .filter_map(|(name, slot)| {
+                let state = slot.try_lock().ok()?;
+                state
+                    .as_ref()
+                    .filter(|cached| now.duration_since(cached.at) >= IDEMPOTENCY_TTL)
+                    .map(|_| name.clone())
+            })
+            .collect();
+        for name in stale {
+            map.remove(&name);
+        }
+        if map.len() >= IDEMPOTENCY_CAP && !map.contains_key(&key) {
+            let mut completed: Vec<(Instant, String)> = map
+                .iter()
+                .filter_map(|(name, slot)| {
+                    let state = slot.try_lock().ok()?;
+                    let cached = state.as_ref()?;
+                    Some((cached.at, name.clone()))
+                })
+                .collect();
+            completed.sort_by_key(|(at, _)| *at);
+            for (_, name) in completed {
+                if map.len() < IDEMPOTENCY_CAP {
+                    break;
+                }
+                map.remove(&name);
+            }
+        }
+        let slot = map
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+            .clone();
+        Ok(slot)
+    }
+
+    /// Runs a destructive action once per `idempotency_key` and replays its
+    /// stored result for repeats, including concurrent repeats.
+    pub async fn idempotent<T>(
+        &self,
+        agent: &Agent,
+        action: &str,
+        target: &str,
+        key: Option<&str>,
+        run: impl Future<Output = Result<T>> + Send,
+    ) -> Result<T>
+    where
+        T: Serialize + DeserializeOwned + Send,
+    {
+        let Some(key) = key else {
+            return run.await;
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(Error::InvalidArgument(
+                "`idempotency_key` must not be empty".into(),
+            ));
+        }
+        if key.chars().count() > 200 {
+            return Err(Error::InvalidArgument(
+                "`idempotency_key` must be at most 200 characters".into(),
+            ));
+        }
+        let slot_key = format!("{}\u{1f}{action}\u{1f}{target}\u{1f}{key}", agent.name);
+        let slot = self.idempotency_slot(slot_key)?;
+        let mut guard = slot.lock().await;
+        if let Some(cached) = guard.as_ref() {
+            if cached.at.elapsed() < IDEMPOTENCY_TTL {
+                return serde_json::from_value(cached.value.clone()).map_err(|error| {
+                    Error::Backend(format!("caching an idempotent result: {error}"))
+                });
+            }
+            *guard = None;
+        }
+        let result = run.await?;
+        let value = serde_json::to_value(&result)
+            .map_err(|error| Error::Backend(format!("caching an idempotent result: {error}")))?;
+        *guard = Some(CachedResult {
+            at: Instant::now(),
+            value,
+        });
+        Ok(result)
+    }
+
     /// Opens a session to a saved device or an ad-hoc endpoint, reusing a live
     /// session to the same target when the agent already has one.
     ///
@@ -277,6 +467,28 @@ impl App {
             }
         };
         let address = endpoint.address();
+        // One live session controls a target at a time. Another agent waits
+        // for it to close; the owner is named without revealing its session id.
+        let blocked = {
+            let metas = self.lock_meta()?;
+            metas.iter().find_map(|(id, meta)| {
+                let other_active = meta.agent != *agent
+                    && meta.endpoint.address() == address
+                    && self
+                        .sessions
+                        .get(id)
+                        .is_ok_and(|handle| handle.state().is_active());
+                other_active.then(|| meta.agent.name.clone())
+            })
+        };
+        if let Some(owner) = blocked {
+            return Err(Error::AccessDenied {
+                agent: agent.name.clone(),
+                reason: format!(
+                    "take control of {address}: agent {owner:?} already has an active session; use another device or wait for that session to close"
+                ),
+            });
+        }
         let live = {
             let metas = self.lock_meta()?;
             metas
@@ -303,7 +515,10 @@ impl App {
                     ));
                 }
                 let ssh = Arc::new(SshSession::new(target, &*self.files_dir));
-                if matches!(endpoint.protocol, Protocol::Vnc | Protocol::Ard) {
+                if matches!(
+                    endpoint.protocol,
+                    Protocol::Vnc | Protocol::Ard | Protocol::Rdp
+                ) {
                     let port = endpoint.effective_port().unwrap_or(5900);
                     let tunnel = ssh.open_tunnel(&endpoint.host, port).await?;
                     Some(Arc::new(Companion {
@@ -317,7 +532,12 @@ impl App {
             None => None,
         };
         let dialled = match &companion {
-            Some(companion) if matches!(endpoint.protocol, Protocol::Vnc | Protocol::Ard) => {
+            Some(companion)
+                if matches!(
+                    endpoint.protocol,
+                    Protocol::Vnc | Protocol::Ard | Protocol::Rdp
+                ) =>
+            {
                 Endpoint {
                     host: "127.0.0.1".into(),
                     port: companion._tunnel.as_ref().map(Tunnel::local_port),
@@ -496,6 +716,29 @@ impl App {
         Ok((handle, companion))
     }
 
+    /// Checks that this agent may run `command` on the device's terminal,
+    /// including its terminal allow/deny globs.
+    pub fn check_terminal(&self, agent: &Agent, id: &str, command: &str) -> Result<()> {
+        let _ = self.check_session(agent, id, Capability::Terminal)?;
+        self.policy
+            .check_terminal(&agent.name, command)
+            .map_err(|denial| Error::AccessDenied {
+                agent: agent.name.clone(),
+                reason: denial.reason,
+            })
+    }
+
+    /// Checks that this agent may transfer a file at `remote`, including its file allow/deny globs.
+    pub fn check_file(&self, agent: &Agent, id: &str, remote: &str) -> Result<()> {
+        let _ = self.check_session(agent, id, Capability::FileTransfer)?;
+        self.policy
+            .check_file(&agent.name, remote)
+            .map_err(|denial| Error::AccessDenied {
+                agent: agent.name.clone(),
+                reason: denial.reason,
+            })
+    }
+
     /// Runs one command on the device over SSH.
     pub async fn terminal(
         &self,
@@ -505,6 +748,7 @@ impl App {
         timeout: Duration,
         max_output_bytes: usize,
     ) -> Result<CommandOutput> {
+        self.check_terminal(agent, id, command)?;
         let (_, companion) = self.ssh(agent, id, Capability::Terminal)?;
         companion.ssh.run(command, timeout, max_output_bytes).await
     }
@@ -518,6 +762,7 @@ impl App {
         local: &str,
         remote: &str,
     ) -> Result<FileTransfer> {
+        self.check_file(agent, id, remote)?;
         let (_, companion) = self.ssh(agent, id, Capability::FileTransfer)?;
         match direction {
             Direction::Upload => companion.ssh.upload(local, remote).await,
@@ -618,6 +863,29 @@ impl App {
         })
     }
 
+    fn ocr_language(&self, id: &str) -> Result<String> {
+        Ok(self
+            .lock_meta()?
+            .get(id)
+            .and_then(|meta| meta.endpoint.option("ocr_language").map(str::to_string))
+            .unwrap_or_else(|| "eng".into()))
+    }
+
+    /// Recognises all words on `frame` with the device's OCR language.
+    async fn recognize(&self, frame: &Frame, language: String) -> Result<Vec<TextBox>> {
+        let engine = self.ocr.clone().ok_or_else(|| {
+            Error::Unsupported(
+                "ocr",
+                "no OCR engine; install tesseract (brew install tesseract, apt install tesseract-ocr)".into(),
+            )
+        })?;
+        let (width, height) = (frame.width, frame.height);
+        let pixels = frame.pixels.clone();
+        tokio::task::spawn_blocking(move || engine.recognize(width, height, &pixels, &language))
+            .await
+            .map_err(|join_error| Error::Backend(format!("OCR task failed: {join_error}")))?
+    }
+
     /// Looks for `query` on a fresh frame.
     pub async fn find_text(
         &self,
@@ -627,14 +895,43 @@ impl App {
         exact: bool,
     ) -> Result<FoundText> {
         let handle = self.check_session(agent, id, Capability::Screenshot)?;
-        let language = self
-            .lock_meta()?
-            .get(id)
-            .and_then(|meta| meta.endpoint.option("ocr_language").map(str::to_string))
-            .unwrap_or_else(|| "eng".into());
+        let language = self.ocr_language(id)?;
         let frame = handle.fresh_frame().await?;
         let matches = self.matches_in(&frame, language, query, exact).await?;
         Ok(FoundText { frame, matches })
+    }
+
+    /// All OCR text on a fresh frame as lines, without an image.
+    pub async fn screen_digest(&self, agent: &Agent, id: &str) -> Result<ScreenDigest> {
+        let handle = self.check_session(agent, id, Capability::Screenshot)?;
+        let language = self.ocr_language(id)?;
+        let frame = handle.fresh_frame().await?;
+        let boxes = self.recognize(&frame, language).await?;
+        let lines: Vec<DigestLine> = arc_ocr::lines(&boxes)
+            .into_iter()
+            .map(|line| {
+                let (x, y) = center(line.rect);
+                DigestLine {
+                    text: line.text,
+                    confidence: line.confidence,
+                    rect: line.rect,
+                    x,
+                    y,
+                }
+            })
+            .collect();
+        let text = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(ScreenDigest {
+            generation: frame.generation,
+            frame_width: frame.width,
+            frame_height: frame.height,
+            text,
+            lines,
+        })
     }
 
     /// Polls until `query` appears; `None` when it does not within `timeout`.
@@ -647,11 +944,7 @@ impl App {
         timeout: Duration,
     ) -> Result<Option<FoundText>> {
         let handle = self.check_session(agent, id, Capability::Screenshot)?;
-        let language = self
-            .lock_meta()?
-            .get(id)
-            .and_then(|meta| meta.endpoint.option("ocr_language").map(str::to_string))
-            .unwrap_or_else(|| "eng".into());
+        let language = self.ocr_language(id)?;
         let deadline = Instant::now() + timeout;
         loop {
             let frame = handle.fresh_frame().await?;
@@ -668,6 +961,111 @@ impl App {
         }
     }
 
+    /// Rejects an invalid expectation before the action runs. Reads the screen
+    /// with OCR when a text condition is set, so it needs that capability too.
+    pub fn validate_expectation(
+        &self,
+        agent: &Agent,
+        id: &str,
+        expect: &Expectation,
+    ) -> Result<()> {
+        expect.validate()?;
+        if expect.text.is_some() || expect.absent.is_some() {
+            let _ = self.check_session(agent, id, Capability::Screenshot)?;
+            if self.ocr.is_none() {
+                return Err(Error::Unsupported(
+                    "ocr",
+                    "no OCR engine; install tesseract (brew install tesseract, apt install tesseract-ocr)".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the expectation after an action changed the screen by `changed_ratio`.
+    /// A failed expectation is reported in [`ExpectationReport::passed`], not as an error:
+    /// the action already ran and retrying it could repeat it.
+    pub async fn satisfy_expectation(
+        &self,
+        agent: &Agent,
+        id: &str,
+        expect: &Expectation,
+        changed_ratio: Option<f64>,
+    ) -> Result<ExpectationReport> {
+        let started = Instant::now();
+        self.validate_expectation(agent, id, expect)?;
+        if let Some(minimum) = expect.min_change_ratio {
+            let actual = changed_ratio.unwrap_or(0.0);
+            if actual < minimum {
+                return Ok(ExpectationReport {
+                    passed: false,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    matches: Vec::new(),
+                    failure: Some(format!(
+                        "screen changed by {actual}, below expect.min_change_ratio {minimum}"
+                    )),
+                });
+            }
+        }
+        if expect.text.is_none() && expect.absent.is_none() {
+            return Ok(ExpectationReport {
+                passed: true,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                matches: Vec::new(),
+                failure: None,
+            });
+        }
+        let handle = self.check_session(agent, id, Capability::Screenshot)?;
+        let language = self.ocr_language(id)?;
+        let exact = expect.exact.unwrap_or(false);
+        let timeout = Duration::from_secs_f64(expect.timeout_s.unwrap_or(10.0).clamp(0.0, 300.0));
+        let deadline = Instant::now() + timeout;
+        let mut last_matches = Vec::new();
+        loop {
+            let frame = handle.fresh_frame().await?;
+            let boxes = self.recognize(&frame, language.clone()).await?;
+            let mut failures = Vec::new();
+            if let Some(query) = &expect.text {
+                let found = find(&boxes, query, exact);
+                let matches: Vec<TextMatch> = found.into_iter().map(text_match).collect();
+                if matches.is_empty() {
+                    failures.push(format!("text {query:?} is not on screen"));
+                } else {
+                    last_matches = matches;
+                }
+            }
+            if let Some(query) = &expect.absent {
+                let found = find(&boxes, query, exact);
+                let matches: Vec<TextMatch> = found.into_iter().map(text_match).collect();
+                if matches.is_empty() {
+                    if expect.text.is_none() {
+                        last_matches.clear();
+                    }
+                } else {
+                    last_matches = matches;
+                    failures.push(format!("text {query:?} is still on screen"));
+                }
+            }
+            if failures.is_empty() {
+                return Ok(ExpectationReport {
+                    passed: true,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    matches: last_matches,
+                    failure: None,
+                });
+            }
+            let budget = deadline.saturating_duration_since(Instant::now());
+            if budget.is_zero() || handle.wait_for_change(budget, None).await?.is_none() {
+                return Ok(ExpectationReport {
+                    passed: false,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    matches: last_matches,
+                    failure: Some(failures.join("; ")),
+                });
+            }
+        }
+    }
+
     async fn matches_in(
         &self,
         frame: &Frame,
@@ -675,38 +1073,13 @@ impl App {
         query: &str,
         exact: bool,
     ) -> Result<TextMatches> {
-        let engine = self.ocr.clone().ok_or_else(|| {
-            Error::Unsupported(
-                "ocr",
-                "no OCR engine; install tesseract (brew install tesseract, apt install tesseract-ocr)".into(),
-            )
-        })?;
-        let (width, height) = (frame.width, frame.height);
-        let pixels = frame.pixels.clone();
-        let (query, exact) = (query.trim().to_string(), exact);
-        let found = tokio::task::spawn_blocking(move || {
-            let boxes = engine.recognize(width, height, &pixels, &language)?;
-            Ok::<_, Error>(find(&boxes, &query, exact))
-        })
-        .await
-        .map_err(|join_error| Error::Backend(format!("OCR task failed: {join_error}")))??;
+        let boxes = self.recognize(frame, language).await?;
+        let found = find(&boxes, query, exact);
         Ok(TextMatches {
             generation: frame.generation,
-            frame_width: width,
-            frame_height: height,
-            matches: found
-                .into_iter()
-                .map(|found| {
-                    let (x, y) = center(found.rect);
-                    TextMatch {
-                        text: found.text,
-                        confidence: found.confidence,
-                        rect: found.rect,
-                        x,
-                        y,
-                    }
-                })
-                .collect(),
+            frame_width: frame.width,
+            frame_height: frame.height,
+            matches: found.into_iter().map(text_match).collect(),
         })
     }
 
@@ -740,6 +1113,18 @@ impl App {
         self.lock_meta()
             .ok()
             .and_then(|metas| metas.get(id).map(|meta| meta.agent.clone()))
+    }
+}
+
+/// One OCR match in the server's schema, with the point to click.
+fn text_match(found: arc_ocr::Match) -> TextMatch {
+    let (x, y) = center(found.rect);
+    TextMatch {
+        text: found.text,
+        confidence: found.confidence,
+        rect: found.rect,
+        x,
+        y,
     }
 }
 
@@ -1147,6 +1532,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_live_session_per_target_across_agents() {
+        let app = make_app("[agents.alice]\n[agents.bob]\n", false);
+        let alice = Agent::new("alice");
+        let bob = Agent::new("bob");
+        let session = app.connect(&alice, None, Some(endpoint())).await.unwrap();
+        let err = app
+            .connect(&bob, None, Some(endpoint()))
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::AccessDenied { .. }), "{err}");
+        assert!(err.to_string().contains("alice"), "{err}");
+        let other = Endpoint::new(Protocol::Vnc, "10.0.0.10");
+        assert!(app.connect(&bob, None, Some(other)).await.is_ok());
+        app.close(&alice, &session.id).await.unwrap();
+        assert!(app.connect(&bob, None, Some(endpoint())).await.is_ok());
+    }
+
+    #[tokio::test]
     async fn connect_failures_name_the_cause() {
         let app = make_app("", false);
         assert!(matches!(
@@ -1389,6 +1793,125 @@ mod tests {
         assert!(text.contains("\"agent\":\"audited\""));
         assert!(text.contains("\"action\":\"connect\""));
         assert!(text.contains("authentication failed"));
+    }
+
+    #[tokio::test]
+    async fn idempotent_keys_replay_results_and_do_not_rerun() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let app = make_app("", false);
+        let agent = Agent::new("a");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let run = |calls: Arc<AtomicUsize>| async move {
+            let count = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok::<_, Error>(json!({ "call": count }))
+        };
+        let first: Value = app
+            .idempotent(&agent, "test", "t", Some("key-1"), run(calls.clone()))
+            .await
+            .unwrap();
+        let second: Value = app
+            .idempotent(&agent, "test", "t", Some("key-1"), run(calls.clone()))
+            .await
+            .unwrap();
+        assert_eq!(first, json!({ "call": 1 }));
+        assert_eq!(second, first);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let other: Value = app
+            .idempotent(&agent, "test", "t", Some("key-2"), run(calls.clone()))
+            .await
+            .unwrap();
+        assert_eq!(other, json!({ "call": 2 }));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // A failure is not cached: the next call with the same key runs again.
+        let failed: Result<Value> = app
+            .idempotent(&agent, "test", "t", Some("key-3"), async {
+                Err(Error::Backend("boom".into()))
+            })
+            .await;
+        assert!(failed.is_err());
+        let retried: Value = app
+            .idempotent(&agent, "test", "t", Some("key-3"), run(calls.clone()))
+            .await
+            .unwrap();
+        assert_eq!(retried, json!({ "call": 3 }));
+        // An empty key is rejected before the action runs.
+        let rejected: Result<Value> = app
+            .idempotent(&agent, "test", "t", Some("  "), run(calls.clone()))
+            .await;
+        assert!(matches!(rejected, Err(Error::InvalidArgument(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn digest_and_expectations_read_the_screen_without_an_image() {
+        let app = make_app("", true);
+        let agent = Agent::new("a");
+        let session = app.connect(&agent, None, Some(endpoint())).await.unwrap();
+        let digest = app.screen_digest(&agent, &session.id).await.unwrap();
+        assert_eq!(digest.generation, 1);
+        assert_eq!(digest.text, "Save Cancel");
+        assert_eq!(digest.lines.len(), 1);
+        assert_eq!((digest.lines[0].x, digest.lines[0].y), (84, 19));
+
+        let expect = Expectation {
+            text: Some("save".into()),
+            absent: Some("missing".into()),
+            exact: Some(false),
+            ..Expectation::default()
+        };
+        app.validate_expectation(&agent, &session.id, &expect)
+            .unwrap();
+        let report = app
+            .satisfy_expectation(&agent, &session.id, &expect, None)
+            .await
+            .unwrap();
+        assert!(report.passed, "{report:?}");
+        assert_eq!(report.matches.len(), 1);
+        assert_eq!(report.matches[0].text, "Save");
+
+        let missing = Expectation {
+            text: Some("Done".into()),
+            timeout_s: Some(0.0),
+            ..Expectation::default()
+        };
+        let report = app
+            .satisfy_expectation(&agent, &session.id, &missing, None)
+            .await
+            .unwrap();
+        assert!(!report.passed);
+        assert!(
+            report
+                .failure
+                .as_deref()
+                .is_some_and(|reason| reason.contains("Done")),
+            "{report:?}"
+        );
+
+        let unchanged = Expectation {
+            min_change_ratio: Some(0.5),
+            ..Expectation::default()
+        };
+        let report = app
+            .satisfy_expectation(&agent, &session.id, &unchanged, None)
+            .await
+            .unwrap();
+        assert!(!report.passed);
+        assert!(report.failure.is_some());
+
+        let invalid = Expectation::default();
+        assert!(matches!(
+            app.validate_expectation(&agent, &session.id, &invalid),
+            Err(Error::InvalidArgument(_))
+        ));
+        let app_without_ocr = make_app("", false);
+        let session = app_without_ocr
+            .connect(&agent, None, Some(endpoint()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            app_without_ocr.validate_expectation(&agent, &session.id, &expect),
+            Err(Error::Unsupported("ocr", _))
+        ));
     }
 
     #[tokio::test]

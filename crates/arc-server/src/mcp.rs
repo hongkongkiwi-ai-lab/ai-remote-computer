@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arc_core::Error;
 use arc_core::backend::{ClipboardOp, Endpoint};
 use arc_core::input::{Command, CoordSpace, InputOptions, PointerButton};
 use arc_core::{
@@ -20,7 +21,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::app::{Agent, App, ChangeReport, TextMatch, TextMatches};
+use crate::app::{
+    Agent, App, ChangeReport, Expectation, ExpectationReport, ScreenDigest, TextMatch, TextMatches,
+};
 
 /// A repeated command that had no effect this many times is flagged.
 const DEFAULT_SETTLE_MS: u64 = 250;
@@ -104,22 +107,6 @@ impl ArcMcp {
         self.app
             .audit(self.transport, &self.agent, action, target, error, started)
             .await;
-    }
-
-    /// Asks for approval when the policy requires it for this capability.
-    async fn approve(
-        &self,
-        id: &str,
-        capability: Capability,
-        summary: &str,
-        action: &str,
-        arguments: &Value,
-    ) -> Result<(), McpError> {
-        let target = self.app.target(id);
-        self.app
-            .approve(&self.agent, &target, capability, summary, action, arguments)
-            .await
-            .map_err(mcp_error)
     }
 
     async fn typed<T>(
@@ -221,6 +208,12 @@ pub struct InputArgs {
     /// Also return a screenshot taken after the input.
     #[serde(default)]
     pub return_screenshot: Option<bool>,
+    /// Postconditions checked after the input ran; a failed one is reported in `expectation`.
+    #[serde(default)]
+    pub expect: Option<Expectation>,
+    /// Optional key: repeating the call with the same key replays the first result without sending input again.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -232,6 +225,9 @@ pub struct ClipboardArgs {
     /// Text to place on the remote clipboard (`set` only).
     #[serde(default)]
     pub text: Option<String>,
+    /// Optional key: repeating a `set` with the same key replays the first result.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -241,7 +237,7 @@ pub enum ClipboardAction {
     Set,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct InputReport {
     /// Frame generation observed after the input.
     pub generation: u64,
@@ -251,9 +247,12 @@ pub struct InputReport {
     pub changed_ratio: Option<f64>,
     /// Set when the same commands were sent several times without any visible effect.
     pub warning: Option<String>,
+    /// Result of the `expect` postconditions, when one was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expectation: Option<ExpectationReport>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ClipboardReport {
     /// Remote clipboard text (`get` only).
     pub text: Option<String>,
@@ -291,6 +290,12 @@ pub struct ClickTextArgs {
     /// After clicking, wait until the screen stops changing for this many milliseconds (default 500).
     #[serde(default)]
     pub wait_settle_ms: Option<u64>,
+    /// Postconditions checked after the click ran; a failed one is reported in `expectation`.
+    #[serde(default)]
+    pub expect: Option<Expectation>,
+    /// Optional key: repeating the call with the same key replays the first result without clicking again.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -311,7 +316,7 @@ fn default_text_wait_s() -> Option<f64> {
     Some(20.0)
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ClickTextReport {
     /// The match that was clicked.
     pub clicked: TextMatch,
@@ -320,6 +325,9 @@ pub struct ClickTextReport {
     /// Fraction of pixels that changed after the click.
     pub changed_ratio: Option<f64>,
     pub warning: Option<String>,
+    /// Result of the `expect` postconditions, when one was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expectation: Option<ExpectationReport>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -351,9 +359,12 @@ pub struct TerminalArgs {
     /// Bytes kept from each of stdout and stderr (default 16384).
     #[serde(default)]
     pub max_output_bytes: Option<usize>,
+    /// Optional key: repeating the call with the same key replays the first result without running the command again.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct TerminalReport {
     pub command: String,
     pub exit_code: Option<i32>,
@@ -375,6 +386,9 @@ pub struct FileTransferArgs {
     pub local: String,
     /// Path on the device.
     pub remote: String,
+    /// Optional key: repeating the call with the same key replays the first result without transferring again.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -386,7 +400,7 @@ pub enum TransferDirection {
     Download,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct TransferReport {
     pub direction: TransferDirection,
     /// The local file that was sent, or where the downloaded file was stored.
@@ -709,47 +723,70 @@ impl ArcMcp {
         Parameters(args): Parameters<InputArgs>,
     ) -> Result<CallToolResult, McpError> {
         let started = Instant::now();
-        let result = async {
-            let handle = self.session(&args.id, Capability::Input)?;
-            self.approve(
-                &args.id,
-                Capability::Input,
-                &summarize(&args.commands),
-                "input",
-                &serde_json::to_value(&args.commands).unwrap_or_default(),
-            )
-            .await?;
-            let options = InputOptions {
-                coord_space: args.coord_space,
-                wait_settle_ms: Some(args.wait_settle_ms.unwrap_or(DEFAULT_SETTLE_MS).min(5_000)),
-            };
-            let outcome = handle
-                .input_traced(&args.commands, &options)
-                .await
-                .map_err(mcp_error)?;
-            let report = InputReport {
-                generation: outcome.generation,
-                commands: args.commands.len(),
-                changed_ratio: outcome.changed_ratio,
-                warning: outcome.warning,
-            };
-            if args.return_screenshot.unwrap_or(false) {
-                let capture = handle
-                    .screenshot(&ScreenshotOptions::default())
-                    .await
-                    .map_err(mcp_error)?;
-                let mut result = self.render(capture);
-                result.content.insert(
-                    0,
-                    ContentBlock::text(serde_json::to_string(&report).unwrap_or_default()),
-                );
-                return Ok(result);
-            }
-            Ok(CallToolResult::success(vec![ContentBlock::text(
-                serde_json::to_string(&report).unwrap_or_default(),
-            )]))
-        }
-        .await;
+        let key = args.idempotency_key.clone();
+        let result = self
+            .app
+            .idempotent(&self.agent, "mcp.input", &args.id, key.as_deref(), async {
+                let handle = self
+                    .app
+                    .check_session(&self.agent, &args.id, Capability::Input)?;
+                if let Some(expect) = &args.expect {
+                    self.app
+                        .validate_expectation(&self.agent, &args.id, expect)?;
+                }
+                let target = self.app.target(&args.id);
+                self.app
+                    .approve(
+                        &self.agent,
+                        &target,
+                        Capability::Input,
+                        &summarize(&args.commands),
+                        "input",
+                        &serde_json::to_value(&args.commands).unwrap_or_default(),
+                    )
+                    .await?;
+                let options = InputOptions {
+                    coord_space: args.coord_space,
+                    wait_settle_ms: Some(
+                        args.wait_settle_ms.unwrap_or(DEFAULT_SETTLE_MS).min(5_000),
+                    ),
+                };
+                let outcome = handle.input_traced(&args.commands, &options).await?;
+                let expectation = match &args.expect {
+                    Some(expect) => Some(
+                        self.app
+                            .satisfy_expectation(
+                                &self.agent,
+                                &args.id,
+                                expect,
+                                outcome.changed_ratio,
+                            )
+                            .await?,
+                    ),
+                    None => None,
+                };
+                let report = InputReport {
+                    generation: outcome.generation,
+                    commands: args.commands.len(),
+                    changed_ratio: outcome.changed_ratio,
+                    warning: outcome.warning,
+                    expectation,
+                };
+                if args.return_screenshot.unwrap_or(false) {
+                    let capture = handle.screenshot(&ScreenshotOptions::default()).await?;
+                    let mut result = self.render(capture);
+                    result.content.insert(
+                        0,
+                        ContentBlock::text(serde_json::to_string(&report).unwrap_or_default()),
+                    );
+                    return Ok(result);
+                }
+                Ok(CallToolResult::success(vec![ContentBlock::text(
+                    serde_json::to_string(&report).unwrap_or_default(),
+                )]))
+            })
+            .await
+            .map_err(mcp_error);
         self.typed("input", &args.id, started, result).await
     }
 
@@ -767,34 +804,47 @@ impl ArcMcp {
         Parameters(args): Parameters<ClipboardArgs>,
     ) -> Result<Json<ClipboardReport>, McpError> {
         let started = Instant::now();
-        let result = async {
-            let handle = self.session(&args.id, Capability::Clipboard)?;
-            let text = match args.action {
-                ClipboardAction::Get => handle
-                    .clipboard(ClipboardOp::Get)
-                    .await
-                    .map_err(mcp_error)?,
-                ClipboardAction::Set => {
-                    let text = args.text.filter(|text| !text.is_empty()).ok_or_else(|| {
-                        McpError::invalid_params("`text` is required for action `set`", None)
-                    })?;
-                    self.approve(
-                        &args.id,
-                        Capability::Clipboard,
-                        &format!("set the clipboard to {:?}", excerpt(&text)),
-                        "clipboard",
-                        &json!({ "action": "set", "text": text }),
-                    )
-                    .await?;
-                    handle
-                        .clipboard(ClipboardOp::Set { text })
-                        .await
-                        .map_err(mcp_error)?
-                }
-            };
-            Ok(Json(ClipboardReport { text }))
-        }
-        .await;
+        let key = args.idempotency_key.clone();
+        let result = self
+            .app
+            .idempotent(
+                &self.agent,
+                "mcp.clipboard",
+                &args.id,
+                key.as_deref(),
+                async {
+                    let handle =
+                        self.app
+                            .check_session(&self.agent, &args.id, Capability::Clipboard)?;
+                    let text = match args.action {
+                        ClipboardAction::Get => handle.clipboard(ClipboardOp::Get).await?,
+                        ClipboardAction::Set => {
+                            let text =
+                                args.text.filter(|text| !text.is_empty()).ok_or_else(|| {
+                                    Error::InvalidArgument(
+                                        "`text` is required for action `set`".into(),
+                                    )
+                                })?;
+                            let target = self.app.target(&args.id);
+                            self.app
+                                .approve(
+                                    &self.agent,
+                                    &target,
+                                    Capability::Clipboard,
+                                    &format!("set the clipboard to {:?}", excerpt(&text)),
+                                    "clipboard",
+                                    &json!({ "action": "set", "text": text }),
+                                )
+                                .await?;
+                            handle.clipboard(ClipboardOp::Set { text }).await?
+                        }
+                    };
+                    Ok(ClipboardReport { text })
+                },
+            )
+            .await
+            .map(Json)
+            .map_err(mcp_error);
         self.typed("clipboard", &args.id, started, result).await
     }
 
@@ -852,6 +902,29 @@ impl ArcMcp {
     }
 
     #[tool(
+        name = "screen_digest",
+        description = "Read the screen with OCR and return every line of text, its centre in display pixels and its confidence, without an image. Saves tokens compared with a screenshot; use the coordinates with `input`. Needs tesseract on the gateway.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    async fn screen_digest(
+        &self,
+        Parameters(args): Parameters<SessionArgs>,
+    ) -> Result<Json<ScreenDigest>, McpError> {
+        let started = Instant::now();
+        let result = self
+            .app
+            .screen_digest(&self.agent, &args.id)
+            .await
+            .map(Json)
+            .map_err(mcp_error);
+        self.typed("screen_digest", &args.id, started, result).await
+    }
+
+    #[tool(
         name = "click_text",
         description = "Find text on screen with OCR and click its centre. Returns the match clicked and how much the screen changed afterwards.",
         annotations(
@@ -865,58 +938,87 @@ impl ArcMcp {
         Parameters(args): Parameters<ClickTextArgs>,
     ) -> Result<Json<ClickTextReport>, McpError> {
         let started = Instant::now();
-        let result = async {
-            let handle = self.session(&args.id, Capability::Input)?;
-            let found = self
-                .app
-                .find_text(
-                    &self.agent,
-                    &args.id,
-                    &args.query,
-                    args.exact.unwrap_or(false),
-                )
-                .await
-                .map_err(mcp_error)?;
-            let nth = args.nth.unwrap_or(0);
-            let target = found.matches.matches.get(nth).ok_or_else(|| {
-                McpError::invalid_params(
-                    format!(
-                        "match {nth} of {:?} not found; {} occurrence(s) on screen",
-                        args.query,
-                        found.matches.matches.len()
-                    ),
-                    None,
-                )
-            })?;
-            self.approve(
+        let key = args.idempotency_key.clone();
+        let result = self
+            .app
+            .idempotent(
+                &self.agent,
+                "mcp.click_text",
                 &args.id,
-                Capability::Input,
-                &format!("click \"{}\" at ({},{})", target.text, target.x, target.y),
-                "click_text",
-                &json!({ "query": args.query, "nth": nth }),
+                key.as_deref(),
+                async {
+                    let handle =
+                        self.app
+                            .check_session(&self.agent, &args.id, Capability::Input)?;
+                    if let Some(expect) = &args.expect {
+                        self.app
+                            .validate_expectation(&self.agent, &args.id, expect)?;
+                    }
+                    let found = self
+                        .app
+                        .find_text(
+                            &self.agent,
+                            &args.id,
+                            &args.query,
+                            args.exact.unwrap_or(false),
+                        )
+                        .await?;
+                    let nth = args.nth.unwrap_or(0);
+                    let target = found.matches.matches.get(nth).cloned().ok_or_else(|| {
+                        Error::InvalidArgument(format!(
+                            "match {nth} of {:?} not found; {} occurrence(s) on screen",
+                            args.query,
+                            found.matches.matches.len()
+                        ))
+                    })?;
+                    let device = self.app.target(&args.id);
+                    self.app
+                        .approve(
+                            &self.agent,
+                            &device,
+                            Capability::Input,
+                            &format!("click \"{}\" at ({},{})", target.text, target.x, target.y),
+                            "click_text",
+                            &json!({ "query": args.query, "nth": nth }),
+                        )
+                        .await?;
+                    let options = settle(args.wait_settle_ms, 500);
+                    let outcome = handle
+                        .input_traced(
+                            &[Command::Click {
+                                x: Some(target.x),
+                                y: Some(target.y),
+                                button: args.button,
+                                count: args.count.map(|count| count.clamp(1, 3)),
+                            }],
+                            &options,
+                        )
+                        .await?;
+                    let expectation = match &args.expect {
+                        Some(expect) => Some(
+                            self.app
+                                .satisfy_expectation(
+                                    &self.agent,
+                                    &args.id,
+                                    expect,
+                                    outcome.changed_ratio,
+                                )
+                                .await?,
+                        ),
+                        None => None,
+                    };
+                    Ok(ClickTextReport {
+                        clicked: target,
+                        generation: outcome.generation,
+                        changed_ratio: outcome.changed_ratio,
+                        warning: outcome.warning,
+                        expectation,
+                    })
+                },
             )
-            .await?;
-            let options = settle(args.wait_settle_ms, 500);
-            let outcome = handle
-                .input_traced(
-                    &[Command::Click {
-                        x: Some(target.x),
-                        y: Some(target.y),
-                        button: args.button,
-                        count: args.count.map(|count| count.clamp(1, 3)),
-                    }],
-                    &options,
-                )
-                .await
-                .map_err(mcp_error)?;
-            Ok(Json(ClickTextReport {
-                clicked: target.clone(),
-                generation: outcome.generation,
-                changed_ratio: outcome.changed_ratio,
-                warning: outcome.warning,
-            }))
-        }
-        .await;
+            .await
+            .map(Json)
+            .map_err(mcp_error);
         self.typed("click_text", &args.id, started, result).await
     }
 
@@ -1049,44 +1151,58 @@ impl ArcMcp {
         Parameters(args): Parameters<TerminalArgs>,
     ) -> Result<Json<TerminalReport>, McpError> {
         let started = Instant::now();
-        let result = async {
-            self.session(&args.id, Capability::Terminal)?;
-            self.approve(
+        let key = args.idempotency_key.clone();
+        let result = self
+            .app
+            .idempotent(
+                &self.agent,
+                "mcp.terminal",
                 &args.id,
-                Capability::Terminal,
-                &format!("run `{}`", args.command),
-                "terminal",
-                &json!({ "command": args.command }),
+                key.as_deref(),
+                async {
+                    self.app
+                        .check_terminal(&self.agent, &args.id, &args.command)?;
+                    let target = self.app.target(&args.id);
+                    self.app
+                        .approve(
+                            &self.agent,
+                            &target,
+                            Capability::Terminal,
+                            &format!("run `{}`", args.command),
+                            "terminal",
+                            &json!({ "command": args.command }),
+                        )
+                        .await?;
+                    let output = self
+                        .app
+                        .terminal(
+                            &self.agent,
+                            &args.id,
+                            &args.command,
+                            Duration::from_secs_f64(
+                                args.timeout_s
+                                    .unwrap_or(30.0)
+                                    .clamp(1.0, MAX_TERMINAL_SECONDS),
+                            ),
+                            args.max_output_bytes
+                                .unwrap_or(DEFAULT_TERMINAL_OUTPUT)
+                                .min(1 << 20),
+                        )
+                        .await?;
+                    Ok(TerminalReport {
+                        command: output.command,
+                        exit_code: output.exit_code,
+                        stdout: output.stdout,
+                        stderr: output.stderr,
+                        truncated: output.truncated,
+                        timed_out: output.timed_out,
+                        duration_ms: output.duration_ms,
+                    })
+                },
             )
-            .await?;
-            let output = self
-                .app
-                .terminal(
-                    &self.agent,
-                    &args.id,
-                    &args.command,
-                    Duration::from_secs_f64(
-                        args.timeout_s
-                            .unwrap_or(30.0)
-                            .clamp(1.0, MAX_TERMINAL_SECONDS),
-                    ),
-                    args.max_output_bytes
-                        .unwrap_or(DEFAULT_TERMINAL_OUTPUT)
-                        .min(1 << 20),
-                )
-                .await
-                .map_err(mcp_error)?;
-            Ok(Json(TerminalReport {
-                command: output.command,
-                exit_code: output.exit_code,
-                stdout: output.stdout,
-                stderr: output.stderr,
-                truncated: output.truncated,
-                timed_out: output.timed_out,
-                duration_ms: output.duration_ms,
-            }))
-        }
-        .await;
+            .await
+            .map(Json)
+            .map_err(mcp_error);
         self.typed("terminal", &args.id, started, result).await
     }
 
@@ -1104,33 +1220,56 @@ impl ArcMcp {
         Parameters(args): Parameters<FileTransferArgs>,
     ) -> Result<Json<TransferReport>, McpError> {
         let started = Instant::now();
-        let result = async {
-            self.session(&args.id, Capability::FileTransfer)?;
-            let direction = match args.direction {
-                TransferDirection::Upload => Direction::Upload,
-                TransferDirection::Download => Direction::Download,
-            };
-            self.approve(
+        let key = args.idempotency_key.clone();
+        let result = self
+            .app
+            .idempotent(
+                &self.agent,
+                "mcp.file_transfer",
                 &args.id,
-                Capability::FileTransfer,
-                &format!("{:?} {} {:?}", args.direction, args.local, args.remote),
-                "file_transfer",
-                &json!({ "direction": args.direction, "local": args.local, "remote": args.remote }),
+                key.as_deref(),
+                async {
+                    self.app
+                        .check_file(&self.agent, &args.id, &args.remote)?;
+                    let direction = match args.direction {
+                        TransferDirection::Upload => Direction::Upload,
+                        TransferDirection::Download => Direction::Download,
+                    };
+                    let target = self.app.target(&args.id);
+                    self.app
+                        .approve(
+                            &self.agent,
+                            &target,
+                            Capability::FileTransfer,
+                            &format!(
+                                "{:?} {} {:?}",
+                                args.direction, args.local, args.remote
+                            ),
+                            "file_transfer",
+                            &json!({ "direction": args.direction, "local": args.local, "remote": args.remote }),
+                        )
+                        .await?;
+                    let transfer = self
+                        .app
+                        .file_transfer(
+                            &self.agent,
+                            &args.id,
+                            direction,
+                            &args.local,
+                            &args.remote,
+                        )
+                        .await?;
+                    Ok(TransferReport {
+                        direction: args.direction,
+                        local: transfer.local.display().to_string(),
+                        remote: transfer.remote,
+                        bytes: transfer.bytes,
+                    })
+                },
             )
-            .await?;
-            let transfer = self
-                .app
-                .file_transfer(&self.agent, &args.id, direction, &args.local, &args.remote)
-                .await
-                .map_err(mcp_error)?;
-            Ok(Json(TransferReport {
-                direction: args.direction,
-                local: transfer.local.display().to_string(),
-                remote: transfer.remote,
-                bytes: transfer.bytes,
-            }))
-        }
-        .await;
+            .await
+            .map(Json)
+            .map_err(mcp_error);
         self.typed("file_transfer", &args.id, started, result).await
     }
 

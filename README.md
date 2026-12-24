@@ -208,9 +208,10 @@ as the agent `anonymous`. Non-loopback binds without tokens are refused.
 | `list_sessions` / `session_status` | Session states and frame sizes | read-only |
 | `screenshot` | PNG or JPEG; `max_width`, `format`, `crop`, `display`, `changed_since`, `grid`, `find` (OCR), `if_changed_since` | read-only |
 | `wait_for_screen_change` | Block until the screen changes (optionally by a share of pixels) | read-only |
-| `input` | Mouse and keyboard commands in order; reports the effect | destructive |
+| `input` | Mouse and keyboard commands in order; reports the effect; optional `expect` postconditions and `idempotency_key` | destructive |
 | `find_text` | OCR: every occurrence of a word or phrase with its centre point | read-only |
-| `click_text` | OCR: click the `nth` occurrence of a word or phrase | destructive |
+| `screen_digest` | OCR: every line of text with its centre point, without an image | read-only |
+| `click_text` | OCR: click the `nth` occurrence of a phrase; optional `expect` postconditions and `idempotency_key` | destructive |
 | `wait_for_text` | OCR: poll until a word or phrase appears | read-only |
 | `clipboard` | Read or replace the remote clipboard text | idempotent |
 | `displays` | Remote displays: id, position, size, `primary` | read-only |
@@ -219,6 +220,10 @@ as the agent `anonymous`. Non-loopback binds without tokens are refused.
 | `terminal` | Run one command on the device over SSH | destructive |
 | `file_transfer` | Copy one file between the gateway's transfer directory and the device | destructive, idempotent |
 | `reconnect` / `close_session` / `close_all_sessions` | Session lifecycle | idempotent |
+
+Only one live session can control a target at a time: a second agent that
+connects to the same address is refused while the first session is active, and
+the refusal names the other agent. Closing the session releases the target.
 
 ### Screenshots
 
@@ -258,6 +263,20 @@ Coordinates for `input` are pixels of the remote display. Pass
 `wait_settle_ms` (default 250, at most 5000) waits after sending until the
 screen stops changing; `return_screenshot: true` adds a screenshot taken after
 the input.
+
+`expect` checks postconditions after the commands ran: `{"text": "Saved"}` or
+`{"absent": "Loading"}` wait for OCR to see or stop seeing a phrase
+(`exact`, `timeout_s`, default 10 s), and `min_change_ratio` requires a share of
+pixels to have changed. Text and absent checks need the screenshot capability
+and OCR, and are validated before any input is sent. The report carries
+`"expectation": {"passed": false, "failure": "...", "matches": [...]}` when it
+did not hold; that is a result, not an error, because the input already ran.
+
+`idempotency_key` makes a destructive call repeatable: a second call with the
+same key (and same action, session and agent) returns the first result without
+running the input, click, clipboard write, command or transfer again. A failed
+call is not cached. The matching REST routes accept the same field. Keys are
+kept for ten minutes, at most 64 per gateway.
 
 Input commands:
 
@@ -309,10 +328,15 @@ is set:
 
 ### Finding text with OCR
 
-`find_text`, `click_text`, `wait_for_text` and `screenshot` with `find` need
-the `tesseract` binary on the gateway; otherwise they answer "no OCR engine".
-The recognition language is the device option `ocr_language` (default `eng`;
-several as `eng+deu`).
+`find_text`, `screen_digest`, `click_text`, `wait_for_text` and `screenshot`
+with `find` need the `tesseract` binary on the gateway; otherwise they answer
+"no OCR engine". The recognition language is the device option `ocr_language`
+(default `eng`; several as `eng+deu`).
+
+`screen_digest` returns every OCR line with its centre point and confidence,
+without an image, so an agent can read a screen in text instead of spending
+image tokens on a screenshot. Use `find_text` or `click_text` when the exact
+box of a phrase matters.
 
 - Matching is case-insensitive. `exact: true` matches a whole word or phrase
   instead of a substring.
@@ -359,17 +383,18 @@ route, and the REST `input` has no `return_screenshot`.
 | `DELETE /api/sessions/{id}` | | `close_session` |
 | `POST /api/sessions/{id}/reconnect` | | `reconnect` |
 | `GET /api/sessions/{id}/screenshot[.png\|.jpg]` | `max_width`, `format`, `jpeg_quality`, `crop=x,y,w,h`, `grid=cols,rows`, `if_changed_since`, `display`, `changed_since`, `find`, `exact` | `screenshot` |
-| `POST /api/sessions/{id}/input` | `{"commands": [...], "coord_space": "frame", "wait_settle_ms": 250}` | `input` |
-| `GET` / `PUT /api/sessions/{id}/clipboard` | PUT `{"text": "..."}` | `clipboard` |
+| `POST /api/sessions/{id}/input` | `{"commands": [...], "coord_space": "frame", "wait_settle_ms": 250, "expect": {...}, "idempotency_key": "..."}` | `input` |
+| `GET` / `PUT /api/sessions/{id}/clipboard` | PUT `{"text": "...", "idempotency_key": "..."}` | `clipboard` |
+| `GET /api/sessions/{id}/digest` | | `screen_digest` |
 | `GET /api/sessions/{id}/displays` | | `displays` |
 | `GET /api/sessions/{id}/wait_for_change` | `timeout_s`, `min_change_ratio` | `wait_for_screen_change` |
 | `POST /api/sessions/{id}/find_text` | `{"query": "Save", "exact": true}` | `find_text` |
-| `POST /api/sessions/{id}/click_text` | `{"query": "Save", "nth": 0}` | `click_text` |
+| `POST /api/sessions/{id}/click_text` | `{"query": "Save", "nth": 0, "expect": {...}, "idempotency_key": "..."}` | `click_text` |
 | `POST /api/sessions/{id}/wait_for_text` | `{"query": "Done", "timeout_s": 20}` | `wait_for_text` |
 | `GET /api/sessions/{id}/history` | | `session_history` |
 | `POST` / `DELETE /api/sessions/{id}/recording` | POST body `{"dir": "..."}` (optional; a new or empty subdirectory of the recordings directory) | `recording_start` / `recording_stop` |
-| `POST /api/sessions/{id}/terminal` | `{"command": "uptime"}` | `terminal` |
-| `POST /api/sessions/{id}/files` | `{"direction": "download", "remote": "/etc/hosts", "local": "hosts"}` | `file_transfer` |
+| `POST /api/sessions/{id}/terminal` | `{"command": "uptime", "idempotency_key": "..."}` | `terminal` |
+| `POST /api/sessions/{id}/files` | `{"direction": "download", "remote": "/etc/hosts", "local": "hosts", "idempotency_key": "..."}` | `file_transfer` |
 | `ANY /mcp/{agent}` | MCP Streamable HTTP; the token must belong to `{agent}` | |
 
 ```sh
@@ -431,7 +456,7 @@ Options shared by every protocol that has an SSH companion (`vnc`, `ard`,
 
 | Option | Meaning |
 |---|---|
-| `ssh` | SSH destination for the device, for example `admin@192.168.1.10`. Adds `terminal` and `file_transfer`; for `vnc` and `ard` the display connection is tunnelled through it. |
+| `ssh` | SSH destination for the device, for example `admin@192.168.1.10`. Adds `terminal` and `file_transfer`; for `vnc`, `ard` and `rdp` the display connection is tunnelled through it. |
 | `ssh_options` | Comma-separated `ssh` options, for example `Port=2222,IdentityFile=/path/to/key`, passed as `-o` to every `ssh` and `scp` call; a comma separates options only when an allowed key follows it, so a value such as `Ciphers=a,b,c` stays whole. Only connection and key options are accepted (`Port`, `IdentityFile`, `UserKnownHostsFile`, `StrictHostKeyChecking`, `ConnectTimeout`, ...); anything that runs a program (`ProxyCommand`, `ProxyJump`, `RemoteCommand`, ...) is rejected. |
 | `ocr_language` | tesseract language for the text tools (default `eng`). |
 
@@ -451,6 +476,10 @@ require_approval = ["input"]      # capabilities that wait for the approval webh
 devices = ["office-*", "nas"]     # absent or empty = every device
 deny = ["clipboard"]              # connect, screenshot, input, clipboard, displays, manage, terminal, file_transfer
 require_approval = ["input", "terminal", "file_transfer"]   # replaces the list above for this agent
+terminal_allow = ["systemctl status *", "ls *"]   # optional globs over the whole command line
+terminal_deny = ["rm *", "shutdown*"]             # refused even if an allow pattern matches
+file_allow = ["/srv/*", "/tmp/*"]                 # optional globs over the remote file path
+file_deny = ["/etc/*", "*.env"]                   # refused file paths
 
 [approval]
 url = "https://approvals.example/decide"
@@ -607,8 +636,15 @@ live tests on Ubuntu.
 
 ## Roadmap
 
-- VNC: cursor-shape encoding.
-- RDP: an optional H.264 decoder for the graphics pipeline.
+- Browser devices through Chrome DevTools Protocol (DOM, console, network,
+  actions by element) and a standalone accessibility bridge (Windows UIA,
+  macOS AX, Linux AT-SPI).
+- Standalone SSH/SFTP and WinRM devices, Android ADB, and Kubernetes/Docker
+  exec and port-forwarding; VM and console adapters (Proxmox, vSphere,
+  libvirt, serial/Redfish).
+- VNC: cursor-shape encoding, RFB over WebSocket tickets, RSA-AES types.
+- RDP: an optional H.264 decoder for the graphics pipeline, RDPDR drive
+  redirection and RemoteApp.
 
 ## License
 

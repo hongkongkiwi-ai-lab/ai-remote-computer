@@ -12,6 +12,7 @@
 //! GET    /api/sessions/{id}/screenshot[.png|.jpg]   ?max_width=1280&format=jpeg&crop=x,y,w,h&grid=cols,rows&display=0&changed_since=12&find=Save
 //! POST   /api/sessions/{id}/input            {"commands": [...], "coord_space": "frame", "wait_settle_ms": 250}
 //! GET|PUT /api/sessions/{id}/clipboard       PUT {"text": "..."}
+//! GET    /api/sessions/{id}/digest           all OCR lines without an image
 //! GET    /api/sessions/{id}/displays
 //! GET    /api/sessions/{id}/wait_for_change  ?timeout_s=10&min_change_ratio=0.01
 //! POST   /api/sessions/{id}/find_text        {"query": "Save", "exact": true}
@@ -49,7 +50,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::app::{Agent, App, ChangeReport, TextMatch, TextMatches, frame_with_marks};
+use crate::app::{
+    Agent, App, ChangeReport, Expectation, ScreenDigest, TextMatch, TextMatches, frame_with_marks,
+};
 use crate::auth::Tokens;
 use crate::mcp::{
     ArcMcp, ClickTextReport, InputReport, TerminalReport, TransferDirection, TransferReport,
@@ -98,6 +101,7 @@ pub fn router(app: Arc<App>, tokens: Arc<Tokens>, rate_limit_per_minute: u32) ->
             "/api/sessions/{id}/clipboard",
             get(get_clipboard).put(set_clipboard),
         )
+        .route("/api/sessions/{id}/digest", get(screen_digest))
         .route("/api/sessions/{id}/displays", get(displays))
         .route("/api/sessions/{id}/wait_for_change", get(wait_for_change))
         .route("/api/sessions/{id}/reconnect", post(reconnect))
@@ -528,6 +532,12 @@ pub struct InputBody {
     pub coord_space: CoordSpace,
     #[serde(default)]
     pub wait_settle_ms: Option<u64>,
+    /// Postconditions checked after the input ran.
+    #[serde(default)]
+    pub expect: Option<Expectation>,
+    /// Optional key: repeating the call with the same key replays the first result.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 async fn input(
@@ -536,30 +546,50 @@ async fn input(
     Path(id): Path<String>,
     AxumJson(body): AxumJson<InputBody>,
 ) -> Result<AxumJson<InputReport>, ApiError> {
-    let handle = state.app.check_session(&agent, &id, Capability::Input)?;
-    let arguments = serde_json::to_value(&body).unwrap_or_default();
-    state
+    let key = body.idempotency_key.clone();
+    let result = state
         .app
-        .approve(
-            &agent,
-            &state.app.target(&id),
-            Capability::Input,
-            &summarize(&body.commands),
-            "POST /input",
-            &arguments,
-        )
-        .await?;
-    let options = InputOptions {
-        coord_space: body.coord_space,
-        wait_settle_ms: Some(body.wait_settle_ms.unwrap_or(250).min(5_000)),
-    };
-    let outcome = handle.input_traced(&body.commands, &options).await?;
-    Ok(AxumJson(InputReport {
-        generation: outcome.generation,
-        commands: body.commands.len(),
-        changed_ratio: outcome.changed_ratio,
-        warning: outcome.warning,
-    }))
+        .idempotent::<InputReport>(&agent, "rest.input", &id, key.as_deref(), async {
+            let handle = state.app.check_session(&agent, &id, Capability::Input)?;
+            if let Some(expect) = &body.expect {
+                state.app.validate_expectation(&agent, &id, expect)?;
+            }
+            let arguments = serde_json::to_value(&body).unwrap_or_default();
+            state
+                .app
+                .approve(
+                    &agent,
+                    &state.app.target(&id),
+                    Capability::Input,
+                    &summarize(&body.commands),
+                    "POST /input",
+                    &arguments,
+                )
+                .await?;
+            let options = InputOptions {
+                coord_space: body.coord_space,
+                wait_settle_ms: Some(body.wait_settle_ms.unwrap_or(250).min(5_000)),
+            };
+            let outcome = handle.input_traced(&body.commands, &options).await?;
+            let expectation = match &body.expect {
+                Some(expect) => Some(
+                    state
+                        .app
+                        .satisfy_expectation(&agent, &id, expect, outcome.changed_ratio)
+                        .await?,
+                ),
+                None => None,
+            };
+            Ok(InputReport {
+                generation: outcome.generation,
+                commands: body.commands.len(),
+                changed_ratio: outcome.changed_ratio,
+                warning: outcome.warning,
+                expectation,
+            })
+        })
+        .await;
+    result.map(AxumJson).map_err(ApiError::from)
 }
 
 /// One line describing what a batch of commands would do, for approvals.
@@ -603,9 +633,20 @@ async fn get_clipboard(
     Ok(AxumJson(json!({ "text": text })))
 }
 
+async fn screen_digest(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+) -> Result<AxumJson<ScreenDigest>, ApiError> {
+    Ok(AxumJson(state.app.screen_digest(&agent, &id).await?))
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ClipboardBody {
     pub text: String,
+    /// Optional key: repeating the call with the same key replays the first result.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 async fn set_clipboard(
@@ -614,30 +655,34 @@ async fn set_clipboard(
     Path(id): Path<String>,
     AxumJson(body): AxumJson<ClipboardBody>,
 ) -> Result<StatusCode, ApiError> {
+    let key = body.idempotency_key.clone();
+    let text = body.text;
     state
         .app
-        .check_session(&agent, &id, Capability::Clipboard)?;
-    state
-        .app
-        .approve(
-            &agent,
-            &state.app.target(&id),
-            Capability::Clipboard,
-            &format!(
-                "set the clipboard to {:?}",
-                body.text.chars().take(80).collect::<String>()
-            ),
-            "PUT /clipboard",
-            &json!({ "action": "set", "text": body.text }),
-        )
+        .idempotent::<()>(&agent, "rest.clipboard", &id, key.as_deref(), async {
+            let handle = state
+                .app
+                .check_session(&agent, &id, Capability::Clipboard)?;
+            state
+                .app
+                .approve(
+                    &agent,
+                    &state.app.target(&id),
+                    Capability::Clipboard,
+                    &format!(
+                        "set the clipboard to {:?}",
+                        text.chars().take(80).collect::<String>()
+                    ),
+                    "PUT /clipboard",
+                    &json!({ "action": "set", "text": text }),
+                )
+                .await?;
+            handle
+                .clipboard(arc_core::backend::ClipboardOp::Set { text })
+                .await?;
+            Ok(())
+        })
         .await?;
-    clipboard(
-        &state,
-        &agent,
-        &id,
-        arc_core::backend::ClipboardOp::Set { text: body.text },
-    )
-    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -697,6 +742,12 @@ pub struct ClickTextBody {
     pub count: Option<u8>,
     #[serde(default)]
     pub wait_settle_ms: Option<u64>,
+    /// Postconditions checked after the click ran.
+    #[serde(default)]
+    pub expect: Option<Expectation>,
+    /// Optional key: repeating the call with the same key replays the first result.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 async fn click_text(
@@ -705,51 +756,71 @@ async fn click_text(
     Path(id): Path<String>,
     AxumJson(body): AxumJson<ClickTextBody>,
 ) -> Result<AxumJson<ClickTextReport>, ApiError> {
-    let handle = state.app.check_session(&agent, &id, Capability::Input)?;
-    let found = state
+    let key = body.idempotency_key.clone();
+    let result = state
         .app
-        .find_text(&agent, &id, &body.query, body.exact.unwrap_or(false))
-        .await?;
-    let nth = body.nth.unwrap_or(0);
-    let target: TextMatch = found.matches.matches.get(nth).cloned().ok_or_else(|| {
-        arc_core::Error::InvalidArgument(format!(
-            "match {nth} of {:?} not found; {} occurrence(s) on screen",
-            body.query,
-            found.matches.matches.len()
-        ))
-    })?;
-    state
-        .app
-        .approve(
-            &agent,
-            &state.app.target(&id),
-            Capability::Input,
-            &format!("click \"{}\" at ({},{})", target.text, target.x, target.y),
-            "POST /click_text",
-            &json!({ "query": body.query, "nth": nth }),
-        )
-        .await?;
-    let options = InputOptions {
-        coord_space: CoordSpace::Frame,
-        wait_settle_ms: Some(body.wait_settle_ms.unwrap_or(500).min(5_000)),
-    };
-    let outcome = handle
-        .input_traced(
-            &[Command::Click {
-                x: Some(target.x),
-                y: Some(target.y),
-                button: body.button,
-                count: body.count.map(|count| count.clamp(1, 3)),
-            }],
-            &options,
-        )
-        .await?;
-    Ok(AxumJson(ClickTextReport {
-        clicked: target,
-        generation: outcome.generation,
-        changed_ratio: outcome.changed_ratio,
-        warning: outcome.warning,
-    }))
+        .idempotent::<ClickTextReport>(&agent, "rest.click_text", &id, key.as_deref(), async {
+            let handle = state.app.check_session(&agent, &id, Capability::Input)?;
+            if let Some(expect) = &body.expect {
+                state.app.validate_expectation(&agent, &id, expect)?;
+            }
+            let found = state
+                .app
+                .find_text(&agent, &id, &body.query, body.exact.unwrap_or(false))
+                .await?;
+            let nth = body.nth.unwrap_or(0);
+            let target: TextMatch = found.matches.matches.get(nth).cloned().ok_or_else(|| {
+                arc_core::Error::InvalidArgument(format!(
+                    "match {nth} of {:?} not found; {} occurrence(s) on screen",
+                    body.query,
+                    found.matches.matches.len()
+                ))
+            })?;
+            state
+                .app
+                .approve(
+                    &agent,
+                    &state.app.target(&id),
+                    Capability::Input,
+                    &format!("click \"{}\" at ({},{})", target.text, target.x, target.y),
+                    "POST /click_text",
+                    &json!({ "query": body.query, "nth": nth }),
+                )
+                .await?;
+            let options = InputOptions {
+                coord_space: CoordSpace::Frame,
+                wait_settle_ms: Some(body.wait_settle_ms.unwrap_or(500).min(5_000)),
+            };
+            let outcome = handle
+                .input_traced(
+                    &[Command::Click {
+                        x: Some(target.x),
+                        y: Some(target.y),
+                        button: body.button,
+                        count: body.count.map(|count| count.clamp(1, 3)),
+                    }],
+                    &options,
+                )
+                .await?;
+            let expectation = match &body.expect {
+                Some(expect) => Some(
+                    state
+                        .app
+                        .satisfy_expectation(&agent, &id, expect, outcome.changed_ratio)
+                        .await?,
+                ),
+                None => None,
+            };
+            Ok(ClickTextReport {
+                clicked: target,
+                generation: outcome.generation,
+                changed_ratio: outcome.changed_ratio,
+                warning: outcome.warning,
+                expectation,
+            })
+        })
+        .await;
+    result.map(AxumJson).map_err(ApiError::from)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -840,6 +911,9 @@ pub struct TerminalBody {
     /// Bytes kept from each of stdout and stderr (default 16384).
     #[serde(default)]
     pub max_output_bytes: Option<usize>,
+    /// Optional key: repeating the call with the same key replays the first result.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 async fn terminal(
@@ -848,37 +922,44 @@ async fn terminal(
     Path(id): Path<String>,
     AxumJson(body): AxumJson<TerminalBody>,
 ) -> Result<AxumJson<TerminalReport>, ApiError> {
-    state.app.check_session(&agent, &id, Capability::Terminal)?;
-    state
+    let key = body.idempotency_key.clone();
+    let result = state
         .app
-        .approve(
-            &agent,
-            &state.app.target(&id),
-            Capability::Terminal,
-            &format!("run `{}`", body.command),
-            "POST /terminal",
-            &json!({ "command": body.command }),
-        )
-        .await?;
-    let output = state
-        .app
-        .terminal(
-            &agent,
-            &id,
-            &body.command,
-            Duration::from_secs_f64(body.timeout_s.unwrap_or(30.0).clamp(1.0, 120.0)),
-            body.max_output_bytes.unwrap_or(16 * 1024).min(1 << 20),
-        )
-        .await?;
-    Ok(AxumJson(TerminalReport {
-        command: output.command,
-        exit_code: output.exit_code,
-        stdout: output.stdout,
-        stderr: output.stderr,
-        truncated: output.truncated,
-        timed_out: output.timed_out,
-        duration_ms: output.duration_ms,
-    }))
+        .idempotent::<TerminalReport>(&agent, "rest.terminal", &id, key.as_deref(), async {
+            state.app.check_terminal(&agent, &id, &body.command)?;
+            state
+                .app
+                .approve(
+                    &agent,
+                    &state.app.target(&id),
+                    Capability::Terminal,
+                    &format!("run `{}`", body.command),
+                    "POST /terminal",
+                    &json!({ "command": body.command }),
+                )
+                .await?;
+            let output = state
+                .app
+                .terminal(
+                    &agent,
+                    &id,
+                    &body.command,
+                    Duration::from_secs_f64(body.timeout_s.unwrap_or(30.0).clamp(1.0, 120.0)),
+                    body.max_output_bytes.unwrap_or(16 * 1024).min(1 << 20),
+                )
+                .await?;
+            Ok(TerminalReport {
+                command: output.command,
+                exit_code: output.exit_code,
+                stdout: output.stdout,
+                stderr: output.stderr,
+                truncated: output.truncated,
+                timed_out: output.timed_out,
+                duration_ms: output.duration_ms,
+            })
+        })
+        .await;
+    result.map(AxumJson).map_err(ApiError::from)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -889,6 +970,9 @@ pub struct TransferBody {
     pub local: String,
     /// Path on the device.
     pub remote: String,
+    /// Optional key: repeating the call with the same key replays the first result.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 async fn file_transfer(
@@ -897,34 +981,48 @@ async fn file_transfer(
     Path(id): Path<String>,
     AxumJson(body): AxumJson<TransferBody>,
 ) -> Result<AxumJson<TransferReport>, ApiError> {
-    state
+    let key = body.idempotency_key.clone();
+    let result = state
         .app
-        .check_session(&agent, &id, Capability::FileTransfer)?;
-    let direction = match body.direction {
-        TransferDirection::Upload => Direction::Upload,
-        TransferDirection::Download => Direction::Download,
-    };
-    state
-        .app
-        .approve(
+        .idempotent::<TransferReport>(
             &agent,
-            &state.app.target(&id),
-            Capability::FileTransfer,
-            &format!("{:?} {} {:?}", body.direction, body.local, body.remote),
-            "POST /files",
-            &json!({ "direction": body.direction, "local": body.local, "remote": body.remote }),
+            "rest.file_transfer",
+            &id,
+            key.as_deref(),
+            async {
+                state.app.check_file(&agent, &id, &body.remote)?;
+                let direction = match body.direction {
+                    TransferDirection::Upload => Direction::Upload,
+                    TransferDirection::Download => Direction::Download,
+                };
+                state
+                    .app
+                    .approve(
+                        &agent,
+                        &state.app.target(&id),
+                        Capability::FileTransfer,
+                        &format!(
+                            "{:?} {} {:?}",
+                            body.direction, body.local, body.remote
+                        ),
+                        "POST /files",
+                        &json!({ "direction": body.direction, "local": body.local, "remote": body.remote }),
+                    )
+                    .await?;
+                let transfer = state
+                    .app
+                    .file_transfer(&agent, &id, direction, &body.local, &body.remote)
+                    .await?;
+                Ok(TransferReport {
+                    direction: body.direction,
+                    local: transfer.local.display().to_string(),
+                    remote: transfer.remote,
+                    bytes: transfer.bytes,
+                })
+            },
         )
-        .await?;
-    let transfer = state
-        .app
-        .file_transfer(&agent, &id, direction, &body.local, &body.remote)
-        .await?;
-    Ok(AxumJson(TransferReport {
-        direction: body.direction,
-        local: transfer.local.display().to_string(),
-        remote: transfer.remote,
-        bytes: transfer.bytes,
-    }))
+        .await;
+    result.map(AxumJson).map_err(ApiError::from)
 }
 
 #[cfg(test)]
@@ -1257,6 +1355,51 @@ mod tests {
         assert_eq!(history[0]["action"], "connect");
         assert_eq!(history.last().unwrap()["action"], "input");
 
+        // Repeating a destructive call with the same idempotency key replays
+        // its result and does not run the input again.
+        let keyed = r#"{"commands":[{"type":"click","x":2,"y":2}],"wait_settle_ms":20,"idempotency_key":"click-1"}"#;
+        let (status, first) = call(
+            &router,
+            "POST",
+            &format!("/api/sessions/{id}/input"),
+            Some(token),
+            Some(keyed.into()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&first)
+        );
+        let (status, second) = call(
+            &router,
+            "POST",
+            &format!("/api/sessions/{id}/input"),
+            Some(token),
+            Some(keyed.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first, second);
+        let (_, body) = call(
+            &router,
+            "GET",
+            &format!("/api/sessions/{id}/history"),
+            Some(token),
+            None,
+        )
+        .await;
+        let history: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|step| step["action"] == "input")
+                .count(),
+            2,
+            "{history:?}"
+        );
+
         // A recording goes into a subdirectory of the recordings directory, nowhere else.
         let (status, _) = call(
             &router,
@@ -1309,6 +1452,16 @@ mod tests {
         assert!(dir.ends_with("qa"), "{dir}");
 
         // OCR and SSH features name what is missing instead of failing obscurely.
+        let (status, body) = call(
+            &router,
+            "GET",
+            &format!("/api/sessions/{id}/digest"),
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert!(String::from_utf8_lossy(&body).contains("no OCR engine"));
         let (status, body) = call(
             &router,
             "POST",

@@ -8,7 +8,7 @@ mod find;
 mod marks;
 mod tesseract;
 
-pub use find::find;
+pub use find::{find, lines};
 pub use marks::draw_marks;
 pub use tesseract::Tesseract;
 

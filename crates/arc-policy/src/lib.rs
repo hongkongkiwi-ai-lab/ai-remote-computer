@@ -116,6 +116,14 @@ pub struct AgentRule {
     /// Capabilities that need a human approval before they run; replaces the
     /// policy-wide `require_approval` list for this agent.
     pub require_approval: Vec<Capability>,
+    /// Shell command patterns refused by `terminal` (globs over the whole command line).
+    pub terminal_deny: Vec<String>,
+    /// When non-empty, `terminal` commands must match one of these globs.
+    pub terminal_allow: Vec<String>,
+    /// Remote file path patterns refused by `file_transfer` (globs over the remote path).
+    pub file_deny: Vec<String>,
+    /// When non-empty, remote file paths must match one of these globs.
+    pub file_allow: Vec<String>,
 }
 
 /// Why a request was refused.
@@ -212,6 +220,69 @@ impl Policy {
     /// `true` when the policy grants the whole request.
     pub fn grants(&self, agent: &str, device: Option<&str>, capability: Capability) -> bool {
         self.check(agent, device, capability).is_ok()
+    }
+
+    /// Checks a terminal command against the agent's allow/deny globs. Does not
+    /// repeat the capability and device checks: callers use [`Policy::check`] for those.
+    pub fn check_terminal(&self, agent: &str, command: &str) -> std::result::Result<(), Denial> {
+        let Some(rule) = self.agents.get(agent) else {
+            return Ok(());
+        };
+        if rule
+            .terminal_deny
+            .iter()
+            .any(|pattern| glob_match(pattern, command))
+        {
+            return Err(Denial {
+                agent: agent.to_string(),
+                reason: format!("run a command matching {:?}", command),
+            });
+        }
+        if !rule.terminal_allow.is_empty()
+            && !rule
+                .terminal_allow
+                .iter()
+                .any(|pattern| glob_match(pattern, command))
+        {
+            return Err(Denial {
+                agent: agent.to_string(),
+                reason: format!(
+                    "run a command outside the terminal allow list: {:?}",
+                    command
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Checks a remote file path against the agent's allow/deny globs. Does not
+    /// repeat the capability and device checks: callers use [`Policy::check`] for those.
+    pub fn check_file(&self, agent: &str, path: &str) -> std::result::Result<(), Denial> {
+        let Some(rule) = self.agents.get(agent) else {
+            return Ok(());
+        };
+        if rule
+            .file_deny
+            .iter()
+            .any(|pattern| glob_match(pattern, path))
+        {
+            return Err(Denial {
+                agent: agent.to_string(),
+                reason: format!("transfer a file at {path:?}"),
+            });
+        }
+        if !rule.file_allow.is_empty()
+            && !rule
+                .file_allow
+                .iter()
+                .any(|pattern| glob_match(pattern, path))
+        {
+            return Err(Denial {
+                agent: agent.to_string(),
+                reason: format!("transfer a file outside the file allow list: {path:?}"),
+            });
+        }
+        Ok(())
     }
 
     pub fn check(
@@ -425,6 +496,35 @@ devices = []
         assert!(!glob_match("h?st", "heist"));
         assert!(!glob_match("office-*", "home-pc"));
         assert!(!glob_match("nas", "nas2"));
+    }
+
+    #[test]
+    fn terminal_and_file_rules_match_globs() {
+        let policy = Policy::from_toml(
+            r#"
+[agents.guarded]
+terminal_deny = ["rm *", "shutdown*"]
+terminal_allow = ["systemctl status *", "ls *", "uptime"]
+file_deny = ["/etc/*", "*.env"]
+file_allow = ["/srv/*", "/tmp/*"]
+
+[agents.readonly]
+terminal_allow = ["uptime"]
+"#,
+        )
+        .unwrap();
+        assert!(policy.check_terminal("guarded", "uptime").is_ok());
+        assert!(policy.check_terminal("guarded", "ls -la /tmp").is_ok());
+        assert!(policy.check_terminal("guarded", "rm -rf /").is_err());
+        assert!(policy.check_terminal("guarded", "echo hi").is_err());
+        assert!(policy.check_file("guarded", "/srv/app.conf").is_ok());
+        assert!(policy.check_file("guarded", "/etc/passwd").is_err());
+        assert!(policy.check_file("guarded", "/srv/secret.env").is_err());
+        assert!(policy.check_file("guarded", "/home/x").is_err());
+        // Agents without rules pass.
+        assert!(policy.check_terminal("other", "rm -rf /").is_ok());
+        assert!(policy.check_file("other", "/etc/passwd").is_ok());
+        assert!(Policy::from_toml("[agents.x]\nttypo = []").is_err());
     }
 
     #[test]

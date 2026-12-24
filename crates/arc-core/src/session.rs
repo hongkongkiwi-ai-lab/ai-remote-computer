@@ -323,7 +323,7 @@ impl SessionState {
         matches!(self, SessionState::Connected)
     }
 
-    fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         matches!(
             self,
             SessionState::Connecting | SessionState::Connected | SessionState::Reconnecting

@@ -22,7 +22,7 @@ pub fn find(boxes: &[TextBox], query: &str, exact: bool) -> Vec<Match> {
         return matches;
     }
     let texts: Vec<String> = boxes.iter().map(|b| normalise(&b.text)).collect();
-    for line in lines(boxes) {
+    for line in line_indices(boxes) {
         let mut start = 0;
         while start < line.len() {
             let rest = &line[start..];
@@ -74,10 +74,37 @@ fn joined<'a>(indices: &[usize], text: impl Fn(usize) -> &'a str) -> String {
         .join(" ")
 }
 
+/// A line of recognised words, sorted left to right.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line {
+    pub text: String,
+    /// Lowest confidence of the words on the line.
+    pub confidence: f32,
+    /// Union of the word boxes.
+    pub rect: Rect,
+}
+
 /// Groups boxes into lines (top to bottom) and sorts each line left to right.
 /// A box joins the current line when its vertical span overlaps the line's
 /// span by at least half of the shorter height.
-fn lines(boxes: &[TextBox]) -> Vec<Vec<usize>> {
+pub fn lines(boxes: &[TextBox]) -> Vec<Line> {
+    line_indices(boxes)
+        .into_iter()
+        .map(|indices| {
+            let (rect, confidence) = union(boxes, &indices);
+            Line {
+                text: joined(&indices, |i| boxes[i].text.as_str()),
+                confidence,
+                rect,
+            }
+        })
+        .collect()
+}
+
+/// Groups boxes into lines (top to bottom) and sorts each line left to right.
+/// A box joins the current line when its vertical span overlaps the line's
+/// span by at least half of the shorter height.
+fn line_indices(boxes: &[TextBox]) -> Vec<Vec<usize>> {
     let mut order: Vec<usize> = (0..boxes.len()).collect();
     order.sort_by_key(|&i| (boxes[i].rect.y, boxes[i].rect.x));
     let mut lines: Vec<([u32; 2], Vec<usize>)> = Vec::new();
@@ -192,6 +219,21 @@ mod tests {
         let partial = find(&boxes, "cancel", false);
         assert_eq!(partial.len(), 2);
         assert_eq!(partial[1].text, "Cancellation");
+    }
+
+    #[test]
+    fn lines_group_words_and_join_text() {
+        let boxes = [
+            tb("Save", 10, 10, 40, 20, 0.9),
+            tb("Cancel", 100, 10, 60, 20, 0.8),
+            tb("Next", 10, 50, 40, 20, 0.7),
+        ];
+        let got = lines(&boxes);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].text, "Save Cancel");
+        assert_eq!(got[0].confidence, 0.8);
+        assert_eq!(got[0].rect, rect(10, 10, 150, 20));
+        assert_eq!(got[1].text, "Next");
     }
 
     #[test]

@@ -41,6 +41,11 @@
   closing a session check only that the session belongs to the agent;
   `recording_start` also needs `screenshot`. An agent limited to named devices
   loses the use of a session whose device was deleted or re-addressed.
+  `terminal_allow`/`terminal_deny` and `file_allow`/`file_deny` on an agent
+  apply globs to the whole command line and to the remote file path; a deny
+  match always wins. Only one live session can control a target at a time: a
+  second agent connecting to the same address is refused with 403 until the
+  first session closes.
 - **Approvals**: capabilities listed in `require_approval` wait for an HTTP
   answer from a reviewer before `input`, `terminal`, `file_transfer` or a
   clipboard write runs.
@@ -104,10 +109,11 @@
   matching the error text, because the connector does not expose a stable
   logon-failure variant.
 - **`terminal` and `file_transfer` run with the full rights of the SSH
-  account** on the device. `arc` confines only the gateway side of a transfer;
-  it does not restrict which commands run or which remote paths they touch.
-  Put the capabilities in `deny` or `require_approval` for agents that should
-  not have that power.
+  account** on the device. `arc` confines the gateway side of a transfer and
+  can filter command lines and remote paths with the policy's globs, but those
+  globs are a guard rail, not a sandbox: shell syntax can still compose a
+  command the globs did not anticipate. Put the capabilities in `deny` or
+  `require_approval` for agents that should not have that power.
 - **The approval webhook sees the whole call.** `arguments` carries the
   commands (including text that would be typed), the terminal command line or
   the transfer paths, verbatim. `[approval] url` may be `http://`, and
@@ -126,7 +132,9 @@
 - **Screenshots, clipboard text, recognised text, terminal output and
   downloaded files** pass through the MCP host and its model provider. Treat
   everything on the remote screen and everything a command prints as data that
-  leaves your machine.
+  leaves your machine. An `idempotency_key` caches the result in gateway memory
+  for ten minutes, including any screenshot image or clipboard text it held;
+  nothing is written to disk.
 
 ## Approval webhook contract
 

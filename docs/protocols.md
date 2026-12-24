@@ -64,9 +64,9 @@ written `vncauth`, `vnc-auth` or `password`), `ard` (also `dh`, `mac` or
   key, which proves nothing about the server. `security=rsa` and
   `security=srp` pin either login. The key's SHA-256 is logged on first use;
   `rsa-pin=sha256:<digest>` (the form of `tls-pin`) accepts only that key and
-  refuses any path that cannot check it. The session then runs in the clear
-  as after type 30: Apple's encrypted record layer (`SetEncryption`) is not
-  implemented.
+  refuses any path that cannot check it. The session then runs in Apple's
+  encrypted record layer (see below), unless the `encryption` option is `off`
+  or the login is Diffie-Hellman (type 30), in which case it runs in the clear.
 
 Pixel encodings are offered in the order of the table, which is the client's order of preference, followed by the pseudo-encodings. The `encodings` option names fewer of them or another order (`encodings=tight`, `encodings=zlib,zrle`); unknown names are an invalid argument. Tight is advertised without a JPEG quality level (-23 to -32) and without "Tight without zlib" (-317), so a server that follows the registry sends no JPEG and no uncompressed basic data; both are refused. Its four zlib streams keep their 32 KiB windows for the session, about 170 KiB in all. On the x11vnc fixture ZRLE took 221 to 262 bytes per full frame, Tight 4,495 to 4,660 and Zlib 12,725 to 13,509, so ZRLE stays first and Tight comes before Zlib. `VncBackend::traffic()` reports the rectangles and bytes the server sent per encoding.
 
