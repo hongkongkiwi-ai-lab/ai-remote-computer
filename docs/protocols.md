@@ -84,19 +84,19 @@ to `Super_L`/`Super_R` (Command on macOS).
 `forward` mouse buttons are not supported; the other buttons map to pointer
 buttons 1 to 3 and wheel notches to the wheel buttons.
 
-Verified live against Xvfb + x11vnc. The ARD Diffie-Hellman authentication
-is verified on a clean macOS in CI (`.github/workflows/live-macos.yml`): the
-handshake completes with the 4096-bit group that current macOS sends, the
-server accepts the credentials and sends a first frame. Two findings came
-out of that. macOS closes the connection on the Extended Clipboard
-pseudo-encoding ("text clipboard size out of range"), so Screen Sharing
-devices get the classic cut text instead. And what the session shows is not
-verified: the hosted macOS gives a new account no session ("session not found
-for agent"), and on the one real Mac tried the server refused the console
-account's own session after verifying the password (issue #12). The
-`live_macos_screen_sharing_shows_the_desktop` test in
-`crates/arc-backend-vnc/tests/live_vnc.rs` is for a Mac where the account
-gets a session; it sends no input.
+Verified live against Xvfb + x11vnc, and against a real Mac: with each of
+the three logins (33, 36 and 30) the desktop of the account's own session is
+drawn (`live_macos_screen_sharing_shows_the_desktop` in
+`crates/arc-backend-vnc/tests/live_vnc.rs`; it sends no input). The logon and
+the first frame of all three also run on a clean macOS in CI
+(`.github/workflows/live-macos.yml`). Two findings came out of that. macOS
+closes the connection on the Extended Clipboard pseudo-encoding ("text
+clipboard size out of range"), so Screen Sharing devices get the classic cut
+text instead. And a Mac that shares through Remote Management refuses every
+login for an account without Remote Management privileges, after verifying
+the password ("Authentication or authorization failure"; the server logs
+`no group: com.apple.local.ard_*` and `lg level 0`): the fix is on the Mac,
+see "Screen Sharing on the Mac" in the README.
 
 ## RDP (`rdp`)
 

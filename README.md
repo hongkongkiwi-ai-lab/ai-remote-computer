@@ -47,16 +47,12 @@ Verified live:
   (`tests/fixtures/rustdesk`), through the `headless-client` sidecar
   (`.github/workflows/live-rustdesk.yml`): the desktop appears, typing reaches
   the terminal, and a wrong password ends as an authentication failure.
-
-Not yet verified against real targets:
-
-- **macOS Screen Sharing** (Diffie-Hellman, RSA and SRP logins): the logon
-  and the first frame of all three are verified on a clean macOS in CI
-  (`.github/workflows/live-macos.yml`). What the session shows is not: the
-  hosted macOS gives a new account no session, and on the one real Mac tried
-  the server refused the console account's own session after verifying the
-  password (issue #12). The `shows_the_desktop` live test is in place for a
-  Mac where the account gets a session, and sends no input.
+- **macOS Screen Sharing**: on a real Mac, with all three logins (Apple's
+  RSA, Apple's SRP, and Apple Remote Desktop Diffie-Hellman): the desktop of
+  the account's own session is drawn. The logon and the first frame of all
+  three run on a clean macOS in CI (`.github/workflows/live-macos.yml`). The
+  account has to be allowed to be controlled on the Mac; see
+  [Screen Sharing on the Mac](#screen-sharing-on-the-mac).
 
 See [Testing](#testing) and [Roadmap](#roadmap).
 
@@ -423,7 +419,7 @@ posted to `/mcp/<agent>` counts; `/healthz` does not.
 | Protocol | Authentication | Notes |
 |---|---|---|
 | `vnc` | VNC password, or none | RFB 3.3/3.7/3.8; Raw, CopyRect, Hextile, Zlib, ZRLE; desktop resize; UTF-8 clipboard. Option `security=auto\|vnc\|ard\|rsa\|srp\|none`; `rsa-pin=sha256:<digest>` pins a Screen Sharing Mac's RSA key. Transport: `tls=auto` (default) uses VeNCrypt X.509 when the server offers it; `tls-verify=accept-untrusted` (default) or `strict`; `tls-pin=sha256:<digest>` pins one self-signed certificate. Anonymous TLS (security type 18, and the TLSNone/TLSVNC/TLSPlain sub-types) is not supported. |
-| `ard` | Apple Remote Desktop user + password (Diffie-Hellman), or VNC password | macOS Screen Sharing with no extra install on the Mac. The `tls` options apply when the Mac offers VeNCrypt; otherwise tunnel it through an `ssh` option. |
+| `ard` | Apple RSA, Apple SRP or Apple Remote Desktop user + password, or VNC password | macOS Screen Sharing with no extra install on the Mac. The `tls` options apply when the Mac offers VeNCrypt; otherwise tunnel it through an `ssh` option. |
 | `rdp` | User + password (CredSSP/NLA or TLS) | Classic bitmap graphics (works on every Windows/xrdp). Options: `domain`, `tls=strict` (default `accept-untrusted`), `width`/`height` (both, 640-8192) to request a desktop size, `layout` for the keyboard layout id sent to the server. |
 | `rustdesk` | RustDesk password, server key | Drives an external `headless-client` (set `options.binary` or `ARC_RUSTDESK_CLIENT`). Option `server=host:port`. Experimental; no clipboard, no SSH companion. |
 
@@ -541,6 +537,18 @@ passwords or tokens. `arc serve` refuses to start when the audit log cannot be
 opened (pass `--audit-file`, or `--no-audit` to run without one). Once
 running, an unwritable log is reported and skipped; the action still runs.
 
+### Screen Sharing on the Mac
+
+A Mac that shares its screen through **Remote Management** lets only accounts with Remote Management privileges connect, whatever login the client uses: the password is verified and the session is still refused ("Authentication or authorization failure"). In System Settings, General, Sharing, Remote Management (the ⓘ button), either allow all users or add the account and tick Control. From an administrator shell the same, for one account:
+
+```sh
+sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -configure -allowAccessFor -specifiedUsers
+sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -configure -access -on -privs -ControlObserve -users <account>
+sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -restart -agent
+```
+
+With plain Screen Sharing (no Remote Management), every account that may log in at the Mac may connect. `arc probe <mac>:5900` shows what the Mac offers: security types 30, 33, 35 and 36 are Apple's own (Diffie-Hellman, RSA, Kerberos, SRP).
+
 ## Project layout
 
 ```
@@ -600,8 +608,6 @@ live tests on Ubuntu.
   (Diffie-Hellman key exchange).
 - RDP: graphics pipeline (MS-RDPEGFX) with an optional H.264 decoder.
 - Non-US keyboard layouts for the protocols that lack them.
-- macOS Screen Sharing: the session after the logon (issue #12).
-- `arc-devices` TUI.
 
 ## License
 
