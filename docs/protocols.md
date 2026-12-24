@@ -115,7 +115,9 @@ H.264 decoder is needed.
 - **Servers**: Windows and xrdp 0.10 or newer. xrdp 0.9 and older send a
   placeholder licence certificate whose RSA modulus is shorter than 512 bits;
   IronRDP refuses it and the connection fails with "RSA public key modulus is
-  shorter than 512 bits".
+  shorter than 512 bits". `tests/fixtures/rdp09/` reproduces it and holds the
+  proposed IronRDP change, upstream as
+  [Devolutions/IronRDP#2924](https://github.com/Devolutions/IronRDP/pull/2924).
 - **TLS**: `tls=accept-untrusted` (default) or `tls=strict`.
 - **Desktop size**: with both `width` and `height` set (each 640 to 8192) the
   session asks for that desktop size.

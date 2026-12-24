@@ -38,7 +38,8 @@ Verified live:
   CredSSP, a session opens, typing and the clipboard reach it, and a wrong
   password ends as an authentication failure. xrdp 0.9 and older answer the
   licensing step with a placeholder certificate that IronRDP refuses; use
-  xrdp 0.10 or newer.
+  xrdp 0.10 or newer, or wait for the upstream change
+  ([Devolutions/IronRDP#2924](https://github.com/Devolutions/IronRDP/pull/2924)).
 - **SSH**: against a throwaway sshd started by
   `crates/arc-ssh/scripts/live-sshd.sh` (public-key logon, one command, `scp`
   in both directions, a loopback port tunnel).
