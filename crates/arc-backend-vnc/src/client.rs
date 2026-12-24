@@ -25,16 +25,18 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 
 use crate::apple;
-use crate::auth::{self, Authentication, RfbVersion, SecurityPreference};
+use crate::auth::{self, Authentication, RfbVersion, SecurityPreference, SecurityType};
 use crate::decode::{self, RectSink};
 use crate::keysym;
+use crate::record::{self, Encryption};
 use crate::rfb::{
     CLIENT_FORMAT, CLIP_ACTION_CAPS, CLIP_ACTION_NOTIFY, CLIP_ACTION_PROVIDE, CLIP_ACTION_REQUEST,
     CLIP_FORMAT_TEXT, ClientMsg, ENC_COPYRECT, ENC_DESKTOP_SIZE, ENC_EXT_DESKTOP_SIZE, ENC_HEXTILE,
     ENC_LAST_RECT, ENC_RAW, ENC_TIGHT, ENC_ZLIB, ENC_ZRLE, MASK_LEFT, MASK_MIDDLE, MASK_RIGHT,
     MASK_WHEEL_DOWN, MASK_WHEEL_LEFT, MASK_WHEEL_RIGHT, MASK_WHEEL_UP, MAX_FRAMEBUFFER_PIXELS,
-    MSG_BELL, MSG_FRAMEBUFFER_UPDATE, MSG_SERVER_CUT_TEXT, MSG_SET_COLOUR_MAP_ENTRIES,
-    PIXEL_ENCODINGS, PixelFormat, Reader, client_encodings, parse_encodings,
+    MSG_APPLE_MISC_STATUS, MSG_BELL, MSG_FRAMEBUFFER_UPDATE, MSG_SERVER_CUT_TEXT,
+    MSG_SET_COLOUR_MAP_ENTRIES, PIXEL_ENCODINGS, PixelFormat, Reader, client_encodings,
+    parse_encodings,
 };
 use crate::tight::Tight;
 use crate::tls;
@@ -58,7 +60,7 @@ pub struct Shared {
     /// `Some` once the connection has ended.
     pub closed: watch::Sender<Option<Error>>,
     pub clipboard_caps: Mutex<ClipboardCaps>,
-    pub writer: AsyncMutex<Option<BoxWriter>>,
+    pub writer: AsyncMutex<Option<SessionWriter>>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -165,7 +167,7 @@ impl Shared {
         writer
             .as_mut()
             .ok_or_else(|| Error::NotConnected("disconnected".into()))?
-            .write_all(&buf)
+            .send(&buf)
             .await
             .map_err(Error::from_io)
     }
@@ -639,6 +641,9 @@ async fn read_messages<R: AsyncReadExt + Unpin>(
                 reader.skip(colours * 6).await?;
             }
             MSG_BELL => {}
+            // macOS Screen Sharing's status notices, its heartbeat among them: nothing here
+            // acts on one.
+            MSG_APPLE_MISC_STATUS => reader.skip(7).await?,
             MSG_SERVER_CUT_TEXT => {
                 let mut body = Vec::new();
                 shared.handle_cut_text(reader, &mut body).await?;
@@ -683,6 +688,7 @@ pub struct VncBackend {
     authentication: Authentication,
     /// Pixel encodings to offer, in the order to prefer them.
     encodings: Vec<i32>,
+    encryption: Encryption,
     username: Option<String>,
     password: Option<SecretString>,
     shared: Arc<Shared>,
@@ -701,6 +707,10 @@ impl VncBackend {
         let encodings = match endpoint.option("encodings") {
             Some(value) => parse_encodings(value)?,
             None => PIXEL_ENCODINGS.to_vec(),
+        };
+        let encryption = match endpoint.option("encryption") {
+            Some(value) => Encryption::parse(value)?,
+            None => Encryption::Required,
         };
         let security = match endpoint.option("security") {
             Some(value) => SecurityPreference::parse(value)?,
@@ -743,6 +753,7 @@ impl VncBackend {
                 rsa_pin,
             },
             encodings,
+            encryption,
             username: endpoint.username.clone(),
             password: endpoint.password.clone(),
             shared: Arc::new(Shared {
@@ -817,7 +828,7 @@ impl VncBackend {
             .map_err(Error::from_io)?;
         writer.flush().await.map_err(Error::from_io)?;
 
-        let method = auth::negotiate_with(
+        let (method, wrap_key) = auth::negotiate_with(
             &mut reader,
             &mut writer,
             version,
@@ -838,6 +849,7 @@ impl VncBackend {
             version,
             method: method.name().to_string(),
             certificate: None,
+            wrap_key,
             init,
         })
     }
@@ -885,6 +897,7 @@ impl VncBackend {
             version,
             method,
             certificate,
+            wrap_key,
             init,
         } = connected;
         if init.width == 0
@@ -898,6 +911,31 @@ impl VncBackend {
         }
         *self.shared.lock_fb()? = Framebuffer::new(init.width, init.height)?;
         *lock(&self.shared.clipboard_caps, "clipboard")? = ClipboardCaps::default();
+
+        // A login that left a key turns on Apple's record layer, and a server that does not
+        // confirm it ends the session here rather than let it run on in the clear.
+        let mut reader = reader;
+        let mut writer = SessionWriter {
+            inner: writer,
+            sealer: None,
+            records: Vec::new(),
+        };
+        let encrypted = match wrap_key.filter(|_| self.encryption == Encryption::Required) {
+            None => false,
+            Some(wrap_key) => {
+                let keys = tokio::time::timeout(
+                    FRAME_TIMEOUT,
+                    record::enable(&mut reader, &mut writer.inner, &wrap_key),
+                )
+                .await
+                .map_err(|_| Error::Timeout("session encryption to start".into()))??;
+                let (stream, pushed_back) = reader.into_parts();
+                reader = Reader::new(Box::new(record::RecordReader::new(stream, keys)));
+                reader.unread(&pushed_back);
+                writer.sealer = Some(record::Sealer::new(keys));
+                true
+            }
+        };
         *self
             .description
             .lock()
@@ -908,10 +946,7 @@ impl VncBackend {
             self.port,
             version.label(),
             method,
-            certificate
-                .as_ref()
-                .map(|certificate| format!(", TLS {}", certificate.label()))
-                .unwrap_or_default()
+            describe_security(encrypted, wrap_key.is_some(), &method, &certificate)
         );
         *self.shared.writer.lock().await = Some(writer);
 
@@ -1143,6 +1178,50 @@ fn clipboard_provide_payload(text: &str) -> Result<Vec<u8>> {
 pub(crate) type BoxReader = Box<dyn AsyncRead + Unpin + Send>;
 pub(crate) type BoxWriter = Box<dyn AsyncWrite + Unpin + Send>;
 
+/// The session's writer: the byte stream, sealing what goes out once the server has
+/// confirmed session encryption.
+pub struct SessionWriter {
+    inner: BoxWriter,
+    sealer: Option<record::Sealer>,
+    records: Vec<u8>,
+}
+
+impl SessionWriter {
+    async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let Some(sealer) = &mut self.sealer else {
+            return self.inner.write_all(bytes).await;
+        };
+        self.records.clear();
+        sealer.seal(bytes, &mut self.records);
+        self.inner.write_all(&self.records).await
+    }
+}
+
+/// The security clauses of a session's description, after the login: the TLS certificate,
+/// then whether the session itself is encrypted.
+fn describe_security(
+    encrypted: bool,
+    could_encrypt: bool,
+    method: &str,
+    certificate: &Option<tls::Certificate>,
+) -> String {
+    let mut details = String::new();
+    if let Some(certificate) = certificate {
+        details.push_str(&format!(", TLS {}", certificate.label()));
+    }
+    if encrypted {
+        details.push_str(", session encryption: Apple record layer (AES-128-CBC)");
+    } else if certificate.is_none() {
+        details.push_str(", no session encryption");
+        if could_encrypt {
+            details.push_str(" (encryption=off)");
+        } else if method == SecurityType::Ard.name() {
+            details.push_str(" (Diffie-Hellman login)");
+        }
+    }
+    details
+}
+
 /// A finished security handshake: the streams the session runs on and how to describe it.
 pub(crate) struct Connected {
     pub(crate) reader: Reader<BoxReader>,
@@ -1152,6 +1231,8 @@ pub(crate) struct Connected {
     pub(crate) method: String,
     /// The server's certificate when the session runs over TLS.
     pub(crate) certificate: Option<tls::Certificate>,
+    /// The key Apple's record layer wraps its rekey under, when the login left one.
+    pub(crate) wrap_key: Option<[u8; 16]>,
     pub(crate) init: ServerInit,
 }
 

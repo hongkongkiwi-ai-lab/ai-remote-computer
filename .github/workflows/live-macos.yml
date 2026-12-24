@@ -76,6 +76,9 @@ jobs:
       # where the account gets a session. Three logons: Apple's Diffie-Hellman
       # scheme (security type 30), the RSA envelope Screen Sharing.app itself
       # uses (33, SRP inside it on a Mac that offers SRP), and SRP alone (36).
+      # The RSA and SRP logins go on in Apple's encrypted record layer: the
+      # first frame arrives in records, and the test checks the session
+      # description for the encryption, as it checks for its absence with 30.
       - name: Live macOS Screen Sharing logon
         shell: bash
         run: |

@@ -731,7 +731,7 @@ pub(crate) async fn handshake(
             wire.send(&[ANONYMOUS_TLS]).await?;
             drop(wire);
             let (mut reader, mut writer, certificate) = start_tls(&session, stream, true).await?;
-            let chosen = auth::negotiate_with(
+            let (chosen, wrap_key) = auth::negotiate_with(
                 &mut reader,
                 &mut writer,
                 version,
@@ -751,6 +751,7 @@ pub(crate) async fn handshake(
                 version,
                 method,
                 certificate,
+                wrap_key,
                 init,
             })
         }
@@ -765,6 +766,7 @@ pub(crate) async fn handshake(
             security_result(&mut reader, version, subtype)
                 .await
                 .map_err(Stopped::Failed)?;
+            let wrap_key = None;
             let method = format!("{} over VeNCrypt {subtype}", subtype.credentials());
             let init = client_init(&mut reader, &mut writer)
                 .await
@@ -775,6 +777,7 @@ pub(crate) async fn handshake(
                 version,
                 method,
                 certificate,
+                wrap_key,
                 init,
             })
         }
@@ -796,7 +799,7 @@ pub(crate) async fn handshake(
                 again.extend_from_slice(&offered);
                 wire.reader.unread(&again);
             }
-            let chosen = auth::negotiate_with(
+            let (chosen, wrap_key) = auth::negotiate_with(
                 &mut wire.reader,
                 &mut wire.writer,
                 version,
@@ -819,6 +822,7 @@ pub(crate) async fn handshake(
                 version,
                 method: chosen.name().to_string(),
                 certificate: None,
+                wrap_key,
                 init,
             })
         }
