@@ -1606,7 +1606,7 @@ async fn input_events_reach_the_server_in_rfb_format() {
             .iter()
             .filter(|e| matches!(e, Logged::Pointer { .. } | Logged::Key { .. }))
             .count()
-            >= 9
+            >= 6
     })
     .await;
     let log = server.log()[before..].to_vec();
@@ -1623,19 +1623,11 @@ async fn input_events_reach_the_server_in_rfb_format() {
         },
         Logged::Key {
             down: true,
-            keysym: 0xffe1,
-        },
-        Logged::Key {
-            down: true,
-            keysym: u32::from(b'a'),
+            keysym: u32::from(b'A'),
         },
         Logged::Key {
             down: false,
-            keysym: u32::from(b'a'),
-        },
-        Logged::Key {
-            down: false,
-            keysym: 0xffe1,
+            keysym: u32::from(b'A'),
         },
         Logged::Pointer {
             mask: MASK_LEFT | MASK_WHEEL_UP,

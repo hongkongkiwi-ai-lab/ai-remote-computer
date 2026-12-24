@@ -2,8 +2,6 @@
 
 use arc_core::input::Key;
 
-pub(crate) const XK_SHIFT_L: u32 = 0xffe1;
-
 fn named(key: Key) -> Option<u32> {
     Some(match key {
         Key::Enter => 0xff0d,
@@ -52,69 +50,33 @@ fn named(key: Key) -> Option<u32> {
     })
 }
 
-/// The unshifted keysym behind a US-layout character, and whether it needs Shift.
-fn char_keysym(c: char) -> (u32, bool) {
-    let ascii = |base: char| (u32::from(base as u8), true);
-    match c {
-        'A'..='Z' => (u32::from(c.to_ascii_lowercase()), true),
-        'a'..='z' | '0'..='9' | ' ' => (c as u32, false),
-        '~' => ascii('`'),
-        '!' => ascii('1'),
-        '@' => ascii('2'),
-        '#' => ascii('3'),
-        '$' => ascii('4'),
-        '%' => ascii('5'),
-        '^' => ascii('6'),
-        '&' => ascii('7'),
-        '*' => ascii('8'),
-        '(' => ascii('9'),
-        ')' => ascii('0'),
-        '_' => ascii('-'),
-        '+' => ascii('='),
-        '{' => ascii('['),
-        '}' => ascii(']'),
-        '|' => ascii('\\'),
-        ':' => ascii(';'),
-        '"' => ascii('\''),
-        '<' => ascii(','),
-        '>' => ascii('.'),
-        '?' => ascii('/'),
-        c if (c as u32) <= 0xff => (c as u32, false),
-        c => (0x0100_0000 | c as u32, c.is_uppercase()),
+/// The keysym of a printable character: ASCII and Latin-1 characters map to
+/// their code point, everything else to the Unicode keysym (0x0100xxxx). The
+/// character itself is what a VNC server types; modifiers stay the user's.
+fn char_keysym(c: char) -> u32 {
+    if (c as u32) <= 0xff {
+        c as u32
+    } else {
+        0x0100_0000 | c as u32
     }
 }
 
-/// A key press: the `(down?, keysym)` events to send, and whether a Shift key
-/// was pressed on the caller's behalf and must be released with the key.
-pub(crate) fn press(key: Key, shift_already_held: bool) -> (Vec<(bool, u32)>, bool) {
+/// The key press events for `key`.
+pub(crate) fn press(key: Key) -> Vec<(bool, u32)> {
     match (named(key), key.as_char()) {
-        (Some(keysym), _) => (vec![(true, keysym)], false),
-        (None, Some(c)) => {
-            let (base, needs_shift) = char_keysym(c);
-            let synthetic_shift = needs_shift && !shift_already_held;
-            let mut events = Vec::with_capacity(2);
-            if synthetic_shift {
-                events.push((true, XK_SHIFT_L));
-            }
-            events.push((true, base));
-            (events, synthetic_shift)
-        }
-        (None, None) => (Vec::new(), false),
+        (Some(keysym), _) => vec![(true, keysym)],
+        (None, Some(c)) => vec![(true, char_keysym(c))],
+        (None, None) => Vec::new(),
     }
 }
 
-/// A key release matching [`press`].
-pub(crate) fn release(key: Key, synthetic_shift: bool) -> Vec<(bool, u32)> {
-    let mut events = Vec::with_capacity(2);
-    if let Some(keysym) = named(key) {
-        events.push((false, keysym));
-    } else if let Some(c) = key.as_char() {
-        events.push((false, char_keysym(c).0));
+/// The key release events matching [`press`].
+pub(crate) fn release(key: Key) -> Vec<(bool, u32)> {
+    match (named(key), key.as_char()) {
+        (Some(keysym), _) => vec![(false, keysym)],
+        (None, Some(c)) => vec![(false, char_keysym(c))],
+        (None, None) => Vec::new(),
     }
-    if synthetic_shift {
-        events.push((false, XK_SHIFT_L));
-    }
-    events
 }
 
 #[cfg(test)]
@@ -128,35 +90,28 @@ mod tests {
 
     #[test]
     fn named_keys_map_to_x_keysyms() {
-        assert_eq!(press(parse("enter"), false).0, vec![(true, 0xff0d)]);
-        assert_eq!(press(parse("ctrl"), false).0, vec![(true, 0xffe3)]);
-        assert_eq!(press(parse("meta"), false).0, vec![(true, 0xffeb)]);
-        assert_eq!(release(parse("f5"), false), vec![(false, 0xffc2)]);
+        assert_eq!(press(parse("enter")), vec![(true, 0xff0d)]);
+        assert_eq!(press(parse("ctrl")), vec![(true, 0xffe3)]);
+        assert_eq!(press(parse("meta")), vec![(true, 0xffeb)]);
+        assert_eq!(release(parse("f5")), vec![(false, 0xffc2)]);
     }
 
     #[test]
-    fn uppercase_adds_shift_only_when_not_already_held() {
-        let (events, synthetic) = press(parse("A"), false);
-        assert_eq!(events, vec![(true, XK_SHIFT_L), (true, u32::from(b'a'))]);
-        assert!(synthetic);
-        let (events, synthetic) = press(parse("A"), true);
-        assert_eq!(events, vec![(true, u32::from(b'a'))]);
-        assert!(!synthetic);
-        assert_eq!(
-            release(parse("A"), true),
-            vec![(false, u32::from(b'a')), (false, XK_SHIFT_L)]
-        );
+    fn a_capital_is_its_own_keysym_without_a_synthetic_shift() {
+        // x11vnc looks the keysym up in its keymap and ignores the modifier
+        // the client sends, so a Shift-wrapped lowercase keysym arrived as a
+        // lower-case letter there.
+        let events = press(parse("A"));
+        assert_eq!(events, vec![(true, u32::from(b'A'))]);
+        assert_eq!(release(parse("A")), vec![(false, u32::from(b'A'))]);
     }
 
     #[test]
     fn plain_and_unicode_characters() {
-        assert_eq!(press(parse("z"), false).0, vec![(true, u32::from(b'z'))]);
-        assert_eq!(press(parse("5"), false).0, vec![(true, u32::from(b'5'))]);
-        assert_eq!(
-            press(parse("?"), false).0,
-            vec![(true, XK_SHIFT_L), (true, u32::from(b'/'))]
-        );
-        assert_eq!(press(parse("é"), false).0, vec![(true, 0xe9)]);
-        assert_eq!(press(parse("中"), false).0, vec![(true, 0x0100_4e2d)]);
+        assert_eq!(press(parse("z")), vec![(true, u32::from(b'z'))]);
+        assert_eq!(press(parse("5")), vec![(true, u32::from(b'5'))]);
+        assert_eq!(press(parse("?")), vec![(true, u32::from(b'?'))]);
+        assert_eq!(press(parse("é")), vec![(true, 0xe9)]);
+        assert_eq!(press(parse("中")), vec![(true, 0x0100_4e2d)]);
     }
 }

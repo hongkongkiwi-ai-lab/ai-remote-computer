@@ -14,7 +14,7 @@ use arc_core::backend::{
 use arc_core::coords::Point;
 use arc_core::error::{Error, Result};
 use arc_core::frame::{Frame, buffer_len};
-use arc_core::input::{ButtonState, InputEvent, Key, PointerButton};
+use arc_core::input::{ButtonState, InputEvent, PointerButton};
 use async_trait::async_trait;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -673,7 +673,6 @@ async fn reader_loop<R: AsyncReadExt + Unpin>(
 struct Pressed {
     keys: HashSet<u32>,
     /// The key for which we pressed Shift on the caller's behalf.
-    synthetic_shift: Option<Key>,
     buttons: u8,
     x: u16,
     y: u16,
@@ -778,7 +777,6 @@ impl VncBackend {
             reader_task: AsyncMutex::new(None),
             pressed: Mutex::new(Pressed {
                 keys: HashSet::new(),
-                synthetic_shift: None,
                 buttons: 0,
                 x: 0,
                 y: 0,
@@ -979,12 +977,6 @@ impl VncBackend {
                 keysym,
             })
             .collect();
-        if pressed.synthetic_shift.take().is_some() {
-            msgs.push(ClientMsg::KeyEvent {
-                down: false,
-                keysym: keysym::XK_SHIFT_L,
-            });
-        }
         if pressed.buttons != 0 {
             pressed.buttons = 0;
             msgs.push(ClientMsg::PointerEvent {
@@ -1074,25 +1066,13 @@ impl VncBackend {
                 }
                 InputEvent::Key { key, state } => match state {
                     ButtonState::Down => {
-                        let shift_held = pressed.keys.contains(&keysym::XK_SHIFT_L)
-                            || pressed.keys.contains(&0xffe2);
-                        let (events, synthetic) = keysym::press(key, shift_held);
-                        if synthetic {
-                            pressed.synthetic_shift = Some(key);
-                        }
-                        for (down, keysym) in events {
-                            if down {
-                                pressed.keys.insert(keysym);
-                            }
+                        for (down, keysym) in keysym::press(key) {
+                            pressed.keys.insert(keysym);
                             msgs.push(ClientMsg::KeyEvent { down, keysym });
                         }
                     }
                     ButtonState::Up => {
-                        let synthetic = pressed
-                            .synthetic_shift
-                            .take_if(|owner| *owner == key)
-                            .is_some();
-                        for (down, keysym) in keysym::release(key, synthetic) {
+                        for (down, keysym) in keysym::release(key) {
                             pressed.keys.remove(&keysym);
                             msgs.push(ClientMsg::KeyEvent { down, keysym });
                         }
