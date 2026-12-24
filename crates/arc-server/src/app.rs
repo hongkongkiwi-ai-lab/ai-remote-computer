@@ -983,8 +983,8 @@ impl App {
     }
 
     /// Checks the expectation after an action changed the screen by `changed_ratio`.
-    /// A failed expectation is reported in [`ExpectationReport::passed`], not as an error:
-    /// the action already ran and retrying it could repeat it.
+    /// A failed expectation is reported in its `passed` and `failure` fields, not
+    /// as an error: the action already ran and retrying it could repeat it.
     pub async fn satisfy_expectation(
         &self,
         agent: &Agent,
