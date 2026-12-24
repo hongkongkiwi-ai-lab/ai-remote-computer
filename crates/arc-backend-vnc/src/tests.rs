@@ -2920,8 +2920,11 @@ async fn anything_but_records_after_the_rekey_ends_the_session() {
         let server = start(mac(vec![33, 36])).await;
         let backend = connect(&server, Some("s3cret"), Some("alice")).await;
         let shown = backend.frame().unwrap().generation;
+        // The mock stays up: the refusal itself must end the session, and the client hangs
+        // up. (Closing the socket here as well would race the refusal: a socket closed with
+        // data of ours unread on the mock side reaches Windows as a reset, which discards
+        // the bytes the error text is about.)
         server.send(Script::Wire(wire.clone()));
-        server.send(Script::Close);
         tokio::time::timeout(Duration::from_secs(5), backend.wait_until_closed())
             .await
             .expect("closes");
@@ -2936,7 +2939,8 @@ async fn anything_but_records_after_the_rekey_ends_the_session() {
     }
 
     // A record that does not arrive whole is waited for; the stream ending inside one ends
-    // the session, here with the mock's reset since it had answers of ours unread.
+    // the session. Only the kind is checked: the mock closes its socket with answers of ours
+    // unread, which Windows turns into a reset before the end-of-file could be read.
     let server = start(mac(vec![33, 36])).await;
     let backend = connect(&server, Some("s3cret"), Some("alice")).await;
     server.send(Script::Wire(vec![0, 32, 1, 2, 3]));
