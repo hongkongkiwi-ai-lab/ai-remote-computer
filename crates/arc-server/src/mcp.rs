@@ -1357,7 +1357,7 @@ fn marked_pixels(
 
 #[tool_handler(
     name = "ai-remote-computer",
-    version = "0.1.2",
+    version = "0.2.0",
     instructions = "Remote desktop control for AI agents. Typical flow: list_devices, connect (returns a session id), screenshot, input (click, type, hotkey), wait_for_screen_change, screenshot again, close_session. find_text, click_text and wait_for_text read the screen with OCR and address text by its display coordinates; screenshot can mark every occurrence of a text with numbered markers. Coordinates for input are pixels of the remote display unless coord_space is image, which refers to the last screenshot returned to this session. Sessions stay connected between calls; close them when done. terminal and file_transfer use the device's SSH companion when it has one.",
     router = self.tool_router
 )]
