@@ -23,7 +23,8 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 
-use crate::auth::{self, RfbVersion, SecurityPreference};
+use crate::apple;
+use crate::auth::{self, Authentication, RfbVersion, SecurityPreference};
 use crate::decode::{self, RectSink};
 use crate::keysym;
 use crate::rfb::{
@@ -614,8 +615,8 @@ pub struct VncBackend {
     host: String,
     port: u16,
     protocol: Protocol,
-    security: SecurityPreference,
     tls: tls::Settings,
+    authentication: Authentication,
     username: Option<String>,
     password: Option<SecretString>,
     shared: Arc<Shared>,
@@ -639,13 +640,37 @@ impl VncBackend {
             endpoint.option("tls-verify"),
             endpoint.option("tls-pin"),
         )?;
+        let rsa_pin = match endpoint.option("rsa-pin") {
+            Some(value) => Some(apple::parse_pin(value)?),
+            None => None,
+        };
+        // Apple's RSA login is an account login, and the only one that reads the server's key.
+        if rsa_pin.is_some()
+            && (endpoint.username.is_none()
+                || endpoint.password.as_ref().is_none_or(|p| p.is_empty()))
+        {
+            return Err(Error::InvalidArgument(
+                "vnc option rsa-pin needs a user name and a password: Apple's RSA login is an account login".into(),
+            ));
+        }
+        if rsa_pin.is_some()
+            && !matches!(security, SecurityPreference::Auto | SecurityPreference::Rsa)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "vnc option rsa-pin needs security=rsa or auto; security={} never reads the server's RSA key",
+                security.describe()
+            )));
+        }
         let blank: Arc<[u8]> = Arc::from(vec![0u8; 0]);
         Ok(Self {
             host: endpoint.host.clone(),
             port,
             protocol: endpoint.protocol,
-            security,
             tls,
+            authentication: Authentication {
+                preference: security,
+                rsa_pin,
+            },
             username: endpoint.username.clone(),
             password: endpoint.password.clone(),
             shared: Arc::new(Shared {
@@ -712,13 +737,13 @@ impl VncBackend {
             .map_err(Error::from_io)?;
         writer.flush().await.map_err(Error::from_io)?;
 
-        let method = auth::negotiate(
+        let method = auth::negotiate_with(
             &mut reader,
             &mut writer,
             version,
             self.username.as_deref(),
             self.password.as_ref(),
-            self.security,
+            self.authentication,
         )
         .await?;
 
@@ -753,7 +778,7 @@ impl VncBackend {
                 self.port,
                 self.username.as_deref(),
                 self.password.as_ref(),
-                self.security,
+                self.authentication,
             )
             .await
             {

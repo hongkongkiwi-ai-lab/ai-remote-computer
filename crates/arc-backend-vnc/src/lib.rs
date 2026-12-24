@@ -3,10 +3,12 @@
 //!
 //! Encodings: Raw, CopyRect, Hextile, Zlib and ZRLE, plus the DesktopSize,
 //! ExtendedDesktopSize, LastRect and ExtendedClipboard pseudo-encodings.
-//! Authentication: None, VNC Authentication (DES) and Apple's Diffie-Hellman
-//! "ARD" user/password scheme (security type 30), over TCP or over TLS negotiated
-//! with VeNCrypt (security type 19) or anonymous TLS (type 18).
+//! Authentication: None, VNC Authentication (DES) and Apple's logins for macOS Screen
+//! Sharing, the Diffie-Hellman "ARD" scheme (security type 30), the RSA envelope (33) and
+//! SRP (36), over TCP or over TLS negotiated with VeNCrypt (security type 19) or anonymous
+//! TLS (type 18).
 
+mod apple;
 #[doc(hidden)]
 pub mod auth;
 #[doc(hidden)]

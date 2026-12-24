@@ -38,6 +38,8 @@ ironrdp = { version = "0.19", default-features = false, features = ["client", "c
 md-5 = "0.11"
 num-bigint = "0.5"
 rmcp = { version = "3.16", default-features = false, features = ["server", "macros", "base64", "transport-io", "transport-streamable-http-server"] }
+pbkdf2 = "0.13"
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 rpassword = "7"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-native-certs = "0.8"

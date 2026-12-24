@@ -21,6 +21,10 @@ jobs:
     name: macOS Screen Sharing logon on the runner's own macOS
     runs-on: macos-15-intel
     timeout-minutes: 30
+    env:
+      # SRP's PBKDF2 and 4096-bit arithmetic take seconds unoptimised; the Mac may not
+      # wait that long for the proof.
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     steps:
       - name: Check out (SHA-256 repository)
         # actions/checkout cannot fetch SHA-256 repositories; plain git can.
@@ -69,12 +73,18 @@ jobs:
         run: cargo run -q -p arc-cli -- probe 127.0.0.1:5900
       # The hosted macOS gives a new user no session to show, so the logon and
       # the first frame are what it can verify; `shows_the_desktop` runs only
-      # where the account gets a session.
+      # where the account gets a session. Three logons: Apple's Diffie-Hellman
+      # scheme (security type 30), the RSA envelope Screen Sharing.app itself
+      # uses (33, SRP inside it on a Mac that offers SRP), and SRP alone (36).
       - name: Live macOS Screen Sharing logon
         shell: bash
         run: |
           status=0
-          ARC_TEST_ARD=127.0.0.1:5900 cargo test -p arc-backend-vnc --test live_vnc macos_screen_sharing_logon -- --ignored --nocapture || status=$?
+          for security in ard rsa srp; do
+            echo "::group::Logon with security=$security"
+            ARC_TEST_ARD_SECURITY=$security ARC_TEST_ARD=127.0.0.1:5900 cargo test -p arc-backend-vnc --test live_vnc macos_screen_sharing_logon -- --ignored --nocapture || status=$?
+            echo "::endgroup::"
+          done
           # The password was for this step only.
           echo "ARC_TEST_ARD_PASSWORD=" >> "$GITHUB_ENV"
           exit "$status"

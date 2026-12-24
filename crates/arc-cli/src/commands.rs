@@ -438,9 +438,9 @@ fn security_name(kind: u8) -> &'static str {
         19 => "VeNCrypt (sub-types carry the authentication)",
         22 => "XVP",
         30 => "Apple Remote Desktop (Diffie-Hellman, user + password)",
-        33 => "Apple (digest)",
-        35 => "Apple Remote Desktop (user + password)",
-        36 => "Apple (password)",
+        33 => "Apple RSA (credentials or SRP sealed to the Mac's RSA key)",
+        35 => "Apple Kerberos (GSS-API)",
+        36 => "Apple SRP (user + password)",
         113 => "MSLogon",
         129 => "RSA-AES-256",
         130 => "RSA-AES-256 without session encryption",
@@ -598,7 +598,7 @@ pub async fn probe(target: &str, protocol: Protocol) -> Result<(), String> {
     }
     println!(
         "  client supports: {}",
-        [1u8, 2, 18, 19, 30]
+        [1u8, 2, 18, 19, 30, 33, 36]
             .iter()
             .map(|kind| format!("{kind} ({})", security_name(*kind)))
             .collect::<Vec<_>>()
