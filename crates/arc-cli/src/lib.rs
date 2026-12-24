@@ -65,7 +65,7 @@ pub enum DevicesCommand {
         /// Port; defaults to 5900 for VNC/ARD and 3389 for RDP.
         #[arg(long)]
         port: Option<u16>,
-        /// User name (required for RDP, used by macOS Screen Sharing ARD auth).
+        /// User name (required for RDP, used by macOS Screen Sharing ARD auth, optional for SSH).
         #[arg(long)]
         username: Option<String>,
         /// Read the password from stdin.
@@ -142,7 +142,7 @@ impl ScreenshotArgs {
             return Err("pass --device NAME or --host HOST (with --protocol)".into());
         }
         if self.device.is_none() && self.protocol.is_none() {
-            return Err("--host needs --protocol (vnc, ard, rdp or rustdesk)".into());
+            return Err("--host needs --protocol (vnc, ard, rdp, rustdesk or ssh)".into());
         }
         if self
             .format

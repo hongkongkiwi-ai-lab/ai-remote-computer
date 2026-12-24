@@ -21,6 +21,8 @@ pub enum Protocol {
     Rdp,
     /// RustDesk through an external `headless-client` sidecar.
     Rustdesk,
+    /// Plain SSH: terminal and file access with no remote display.
+    Ssh,
 }
 
 impl Protocol {
@@ -30,6 +32,7 @@ impl Protocol {
             Protocol::Vnc | Protocol::Ard => Some(5900),
             Protocol::Rdp => Some(3389),
             Protocol::Rustdesk => None,
+            Protocol::Ssh => Some(22),
         }
     }
 
@@ -40,15 +43,17 @@ impl Protocol {
             Protocol::Ard => "macOS Screen Sharing (Apple Remote Desktop auth)",
             Protocol::Rdp => "Windows Remote Desktop",
             Protocol::Rustdesk => "RustDesk via headless-client sidecar",
+            Protocol::Ssh => "SSH (terminal and files, no display)",
         }
     }
 
-    pub fn all() -> [Protocol; 4] {
+    pub fn all() -> [Protocol; 5] {
         [
             Protocol::Vnc,
             Protocol::Ard,
             Protocol::Rdp,
             Protocol::Rustdesk,
+            Protocol::Ssh,
         ]
     }
 }
@@ -60,6 +65,7 @@ impl fmt::Display for Protocol {
             Protocol::Ard => "ard",
             Protocol::Rdp => "rdp",
             Protocol::Rustdesk => "rustdesk",
+            Protocol::Ssh => "ssh",
         };
         f.write_str(name)
     }
@@ -74,8 +80,9 @@ impl FromStr for Protocol {
             "ard" | "mac" | "screensharing" | "screen-sharing" => Ok(Protocol::Ard),
             "rdp" => Ok(Protocol::Rdp),
             "rustdesk" => Ok(Protocol::Rustdesk),
+            "ssh" | "sftp" => Ok(Protocol::Ssh),
             other => Err(Error::InvalidArgument(format!(
-                "unknown protocol {other:?} (expected vnc, ard, rdp or rustdesk)"
+                "unknown protocol {other:?} (expected vnc, ard, rdp, rustdesk or ssh)"
             ))),
         }
     }

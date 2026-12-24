@@ -181,6 +181,17 @@ xrdp forwards the remote clipboard only after the client's first clipboard
 write, so the test writes once before reading; a fresh xrdp session's clipboard
 reads empty until then.
 
+## SSH (`ssh`)
+
+`ssh` is a device without a display: `connect` verifies non-interactive access
+with `ssh -o BatchMode=yes ... true` and `terminal` / `file_transfer` then run
+through the device's own SSH companion. The destination is `[user@]host`,
+built from the endpoint's `username` and `host`; explicit `port` adds
+`Port=N` (default 22), and `ssh_options` adds only allowlisted `ssh` options
+(`IdentityFile`, `StrictHostKeyChecking`, `UserKnownHostsFile`, ...).
+`Screenshot`, `input`, `clipboard` and `displays` are answered as unsupported
+with "an SSH device has terminal and file access, not a remote display".
+
 ## RustDesk (`rustdesk`)
 
 `arc` runs the external `headless-client` from the RustDesk fork

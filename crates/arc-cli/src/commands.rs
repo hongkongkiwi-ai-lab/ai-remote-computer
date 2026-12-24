@@ -24,6 +24,7 @@ pub fn backends() -> Arc<BackendRegistry> {
     registry.register(Arc::new(arc_backend_vnc::VncFactory), &[Protocol::Ard]);
     registry.register(Arc::new(arc_backend_rdp::RdpFactory), &[]);
     registry.register(Arc::new(arc_backend_rustdesk::RustdeskFactory), &[]);
+    registry.register(Arc::new(arc_ssh::SshFactory), &[]);
     Arc::new(registry)
 }
 
@@ -553,11 +554,14 @@ async fn probe_rdp(address: SocketAddr) -> Result<(), String> {
     }
 }
 
-/// Reports what a VNC, Screen Sharing or RDP server offers before any credentials change hands.
+/// Reports what a VNC, Screen Sharing, RDP or SSH server offers before any credentials change hands.
 pub async fn probe(target: &str, protocol: Protocol) -> Result<(), String> {
     let address = resolve(target, protocol)?;
     if protocol == Protocol::Rdp {
         return probe_rdp(address).await;
+    }
+    if protocol == Protocol::Ssh {
+        return probe_ssh(address).await;
     }
     let connect = tokio::time::timeout(
         Duration::from_secs(5),
@@ -605,6 +609,38 @@ pub async fn probe(target: &str, protocol: Protocol) -> Result<(), String> {
             .join(", ")
     );
     Ok(())
+}
+
+/// Reads the SSH banner from the server without logging in.
+async fn probe_ssh(address: SocketAddr) -> Result<(), String> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let connect = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect(address),
+    )
+    .await;
+    let stream = match connect {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => return Err(format!("{address}: cannot connect: {error}")),
+        Err(_) => return Err(format!("{address}: connection timed out")),
+    };
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    match tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await {
+        Ok(Ok(_)) if line.starts_with("SSH-") => {
+            println!("{address}: {}", line.trim_end());
+            Ok(())
+        }
+        Ok(Ok(_)) if line.is_empty() => Err(format!(
+            "{address}: connection closed before the SSH banner"
+        )),
+        Ok(Ok(_)) => Err(format!(
+            "{address}: not an SSH server (sent {:?})",
+            line.trim_end()
+        )),
+        Ok(Err(error)) => Err(format!("{address}: not an SSH server ({error})")),
+        Err(_) => Err(format!("{address}: timed out waiting for the SSH banner")),
+    }
 }
 
 /// Moves the master key that is in use now into the OS keychain.

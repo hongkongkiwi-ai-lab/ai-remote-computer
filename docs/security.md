@@ -60,7 +60,9 @@
   `-o BatchMode=yes` first, so nothing prompts and an unknown or changed host
   key is an error, not a question. Your `ssh_config`, `ssh-agent` and
   `known_hosts` apply. Arguments reach the binaries as separate `argv` entries;
-  no local shell parses them.
+  no local shell parses them. The standalone `ssh` protocol uses the same
+  rules, building `[user@]host` from the endpoint and allowing `ssh_options`
+  only from the same allowlist; it never uses a device password.
 - **Transfers** are confined on the gateway side: `file_transfer` reads and
   writes only inside the transfer directory (`--files-dir`, default `transfer`
   in the config directory). A local name may not be absolute, contain `..` or

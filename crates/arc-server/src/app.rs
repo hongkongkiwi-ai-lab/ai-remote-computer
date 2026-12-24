@@ -18,7 +18,9 @@ use arc_core::error::{Error, Result};
 use arc_core::{Frame, SessionHandle, SessionManager, StepRecord};
 use arc_ocr::{OcrEngine, TextBox, center, draw_marks, find};
 use arc_policy::{Capability, Policy};
-use arc_ssh::{CommandOutput, Direction, FileTransfer, SshSession, SshTarget, Tunnel};
+use arc_ssh::{
+    CommandOutput, Direction, FileTransfer, SshSession, SshTarget, Tunnel, target_from_endpoint,
+};
 use arc_store::{DeviceStore, DeviceSummary};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -506,7 +508,7 @@ impl App {
         if let Some(id) = live {
             return self.sessions.get(&id);
         }
-        let companion = match ssh_target(&endpoint) {
+        let companion = match ssh_target(&endpoint)? {
             Some(target) => {
                 if endpoint.protocol == Protocol::Rustdesk {
                     return Err(Error::Unsupported(
@@ -1136,13 +1138,18 @@ pub fn frame_with_marks(frame: &Frame, matches: &[TextMatch]) -> Result<Frame> {
     Frame::new(frame.width, frame.height, frame.generation, pixels.into())
 }
 
-/// The SSH target named by a device's `ssh` option.
-fn ssh_target(endpoint: &Endpoint) -> Option<SshTarget> {
-    let destination = endpoint.option("ssh")?;
-    Some(
-        SshTarget::new(destination)
-            .with_option_list(endpoint.option("ssh_options").unwrap_or_default()),
-    )
+/// The SSH target named by a saved device: its own endpoint for an `ssh`
+/// device, or the `ssh` option for a device with a display.
+fn ssh_target(endpoint: &Endpoint) -> Result<Option<SshTarget>> {
+    if endpoint.protocol == Protocol::Ssh {
+        return target_from_endpoint(endpoint).map(Some);
+    }
+    let Some(destination) = endpoint.option("ssh") else {
+        return Ok(None);
+    };
+    Ok(Some(SshTarget::new(destination).with_option_list(
+        endpoint.option("ssh_options").unwrap_or_default(),
+    )))
 }
 
 fn unix_millis() -> u128 {

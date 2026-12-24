@@ -354,8 +354,10 @@ box of a phrase matters.
 
 ### Terminal and file transfer
 
-These tools need a device with an `ssh` option; for any other device they
-answer that the device has no `ssh` option:
+These tools need a device with an `ssh` option or an `ssh` protocol device;
+for any other device they answer that the device has no `ssh` option. The
+`ssh` protocol needs no display session to work and uses the endpoint's
+host/user/port and allowlisted `ssh_options` directly.
 
 - `terminal` runs one command line on the device and returns `command`,
   `exit_code`, `stdout`, `stderr`, `truncated`, `timed_out` and `duration_ms`.
@@ -449,10 +451,12 @@ posted to `/mcp/<agent>` counts; `/healthz` does not.
 | `vnc` | VNC password, or none | RFB 3.3/3.7/3.8; Raw, CopyRect, Hextile, Zlib, Tight, ZRLE (option `encodings=` narrows or reorders them); desktop resize; UTF-8 clipboard. Option `security=auto\|vnc\|ard\|rsa\|srp\|none`; `rsa-pin=sha256:<digest>` pins a Screen Sharing Mac's RSA key. Transport: `tls=auto` (default) uses VeNCrypt X.509 when the server offers it; `tls-verify=accept-untrusted` (default) or `strict`; `tls-pin=sha256:<digest>` pins one self-signed certificate. Anonymous TLS (security type 18, and the TLSNone/TLSVNC/TLSPlain sub-types) is not supported. |
 | `ard` | Apple RSA, Apple SRP or Apple Remote Desktop user + password, or VNC password | macOS Screen Sharing with no extra install on the Mac. The `tls` options apply when the Mac offers VeNCrypt; otherwise tunnel it through an `ssh` option. |
 | `rdp` | User + password (CredSSP/NLA or TLS) | Classic bitmap graphics (works on every Windows/xrdp). Options: `domain`, `graphics=pipeline` (default) or `bitmap`, `tls=strict` (default `accept-untrusted`), `width`/`height` (both, 640-8192) to request a desktop size, `layout` for the keyboard layout id sent to the server. |
+| `ssh` | SSH key/agent (`BatchMode=yes`; no prompt) | Terminal and file access with no display: `terminal` and `file_transfer` work on the device itself; `screenshot`, `input`, `clipboard` and `displays` answer that an SSH device has no display. `username` and `port` (default 22) build `[user@]host`; `ssh_options` adds allowlisted `ssh` options such as `IdentityFile=...`. |
 | `rustdesk` | RustDesk password, server key | Drives an external `headless-client` (set `options.binary` or `ARC_RUSTDESK_CLIENT`). Option `server=host:port`. Experimental; no clipboard, no SSH companion. |
 
 Options shared by every protocol that has an SSH companion (`vnc`, `ard`,
-`rdp`):
+`rdp`). An `ssh` device is its own companion: use the `ssh_options` option on
+it directly (the `ssh` option is only for display devices):
 
 | Option | Meaning |
 |---|---|

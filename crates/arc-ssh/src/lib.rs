@@ -15,6 +15,9 @@
 //! be reached or the connection dropped) or [`Error::Unsupported`] (the binary
 //! is not installed).
 
+mod backend;
+pub use backend::{SshBackend, SshFactory};
+
 use std::{
     io,
     path::{Component, Path, PathBuf},
@@ -24,7 +27,7 @@ use std::{
     time::Duration,
 };
 
-use arc_core::{Error, Result};
+use arc_core::{Endpoint, Error, Result};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     net::{TcpListener, TcpStream},
@@ -193,6 +196,41 @@ pub struct FileTransfer {
     pub local: PathBuf,
     pub remote: String,
     pub bytes: u64,
+}
+
+/// Builds an ssh target from a device with the `ssh` protocol: `[user@]host`,
+/// an explicit `port` as `Port=`, and the allowed `ssh_options` list.
+pub fn target_from_endpoint(endpoint: &Endpoint) -> Result<SshTarget> {
+    endpoint.validate()?;
+    let host = endpoint.host.trim();
+    if host.starts_with('-') {
+        return Err(Error::InvalidArgument(format!(
+            "ssh host must not start with `-`: {host:?}"
+        )));
+    }
+    let user = endpoint
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|user| !user.is_empty());
+    if let Some(user) = user
+        && (user.contains('@') || user.contains('\0') || user.chars().any(char::is_whitespace))
+    {
+        return Err(Error::InvalidArgument(format!(
+            "ssh username contains whitespace, `@` or NUL: {user:?}"
+        )));
+    }
+    let destination = match user {
+        Some(user) => format!("{user}@{host}"),
+        None => host.to_owned(),
+    };
+    let mut target = SshTarget::new(destination);
+    if let Some(port) = endpoint.port {
+        target = target.with_option(format!("Port={port}"));
+    }
+    target = target.with_option_list(endpoint.option("ssh_options").unwrap_or_default());
+    target.check()?;
+    Ok(target)
 }
 
 /// Cheap to clone. `files_dir` is the only local directory transfers may touch.
@@ -1340,5 +1378,89 @@ mod tests {
         };
         assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
         assert!(!local.exists(), "the partial file was kept");
+    }
+
+    #[test]
+    fn ssh_protocol_endpoint_builds_a_validated_target() {
+        let mut endpoint = Endpoint {
+            protocol: arc_core::Protocol::Ssh,
+            host: "box".into(),
+            port: Some(2222),
+            username: Some("alice".into()),
+            password: None,
+            options: std::collections::BTreeMap::from([(
+                "ssh_options".into(),
+                "IdentityFile=/keys/id,StrictHostKeyChecking=no".into(),
+            )]),
+        };
+        let target = target_from_endpoint(&endpoint).unwrap();
+        assert_eq!(target.destination, "alice@box");
+        assert_eq!(
+            target.options,
+            [
+                "Port=2222",
+                "IdentityFile=/keys/id",
+                "StrictHostKeyChecking=no"
+            ]
+        );
+        // Without a user name the destination is just the host.
+        endpoint.username = None;
+        endpoint.port = None;
+        endpoint.options.clear();
+        assert_eq!(target_from_endpoint(&endpoint).unwrap().destination, "box");
+        // An option that could run a program is refused.
+        endpoint
+            .options
+            .insert("ssh_options".into(), "ProxyCommand=id".into());
+        assert!(matches!(
+            target_from_endpoint(&endpoint),
+            Err(Error::InvalidArgument(_))
+        ));
+        endpoint.options.clear();
+        endpoint.username = Some("alice smith".into());
+        assert!(matches!(
+            target_from_endpoint(&endpoint),
+            Err(Error::InvalidArgument(_))
+        ));
+        endpoint.username = None;
+        endpoint.host = "-box".into();
+        assert!(matches!(
+            target_from_endpoint(&endpoint),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_backend_checks_and_closes_without_a_display() {
+        use arc_core::backend::SessionBackend;
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_bin(dir.path(), "ssh", "exit 0");
+        let session = SshSession::with_binaries(
+            SshTarget::new("host"),
+            dir.path(),
+            ssh,
+            PathBuf::from("scp"),
+        );
+        let backend = Arc::new(SshBackend::new(session, "host".into()));
+        assert!(backend.frame().is_none());
+        backend.connect().await.unwrap();
+        assert!(matches!(
+            backend.refresh(Duration::from_secs(1)).await,
+            Err(Error::Unsupported("ssh", _))
+        ));
+        assert!(matches!(
+            backend.displays().await,
+            Err(Error::Unsupported("ssh", _))
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), backend.wait_until_closed())
+                .await
+                .is_err()
+        );
+        backend.disconnect().await;
+        tokio::time::timeout(Duration::from_secs(1), backend.wait_until_closed())
+            .await
+            .unwrap();
     }
 }

@@ -240,6 +240,7 @@ dependencies = [
  "arc-ocr",
  "arc-policy",
  "arc-server",
+ "arc-ssh",
  "arc-store",
  "axum",
  "base64 0.23.1",
@@ -339,6 +340,7 @@ name = "arc-ssh"
 version = "0.2.0"
 dependencies = [
  "arc-core",
+ "async-trait",
  "tempfile",
  "tokio",
 ]
