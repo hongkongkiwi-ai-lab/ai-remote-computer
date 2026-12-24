@@ -1,0 +1,5 @@
+#!/bin/sh
+# Copies standard input to the CLIPBOARD selection as lowercase hex, two digits
+# per byte: the way back through a VNC clipboard need not keep non-ASCII text
+# intact, and the bytes are what the typing test compares.
+printf '%s' "$(od -An -v -tx1 | tr -d ' \n')" | xclip -selection clipboard

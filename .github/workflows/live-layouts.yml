@@ -1,0 +1,82 @@
+name: Live keyboard layouts
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/live-layouts.yml
+      - crates/arc-core/**
+      - crates/arc-backend-vnc/**
+      - crates/arc-backend-rdp/**
+      - tests/fixtures/vnc-layouts/**
+      - tests/fixtures/rdp-layouts/**
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep local sccache-style wrappers out of CI builds.
+  RUSTC_WRAPPER: ""
+
+jobs:
+  layouts:
+    name: Typing under non-US keyboard layouts (VNC and RDP)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out (SHA-256 repository)
+        # actions/checkout cannot fetch SHA-256 repositories; plain git can.
+        shell: bash
+        run: |
+          git init --object-format=sha256 -q
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' '${{ github.token }}' | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout --detach --quiet FETCH_HEAD
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: VNC layouts fixture (four layouts, one x11vnc each)
+        run: |
+          docker build -t arc-test-vnc-layouts tests/fixtures/vnc-layouts
+          docker run -d --rm --name arc-test-vnc-layouts -p 5960:5960 -p 5961:5961 -p 5962:5962 -p 5963:5963 arc-test-vnc-layouts
+      - name: RDP layouts fixture (xrdp, German session)
+        run: |
+          docker build -t arc-test-rdp-layouts tests/fixtures/rdp-layouts
+          docker run -d --rm --name arc-test-rdp-layouts -p 3395:3389 arc-test-rdp-layouts
+      - name: Wait until the fixtures accept connections
+        run: |
+          # Docker's port proxy accepts before the server does, so probe inside the containers.
+          for container_port in arc-test-vnc-layouts:5960 arc-test-vnc-layouts:5961 arc-test-vnc-layouts:5962 arc-test-vnc-layouts:5963 arc-test-rdp-layouts:3389; do
+            container=${container_port%%:*}
+            port=${container_port##*:}
+            open=false
+            for _ in $(seq 1 60); do
+              if docker exec "$container" bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null; then
+                open=true
+                break
+              fi
+              sleep 1
+            done
+            if [ "$open" != true ]; then
+              echo "$container does not accept connections on port $port"
+              docker logs "$container"
+              exit 1
+            fi
+          done
+      - name: Live VNC layouts test
+        run: cargo test -p arc-backend-vnc --test live_vnc_layouts -- --ignored --nocapture
+        env:
+          ARC_TEST_VNC_LAYOUTS: de=127.0.0.1:5960,fr=127.0.0.1:5961,ru=127.0.0.1:5962,jp=127.0.0.1:5963
+          ARC_TEST_VNC_LAYOUTS_PASSWORD: vncpass
+      - name: Live RDP layouts test
+        run: cargo test -p arc-backend-rdp --test live_rdp_layouts -- --ignored --nocapture
+        env:
+          ARC_TEST_RDP_LAYOUT: 127.0.0.1:3395
+          ARC_TEST_RDP_LAYOUT_PASSWORD: rdppass
+      - name: Session screenshots
+        if: failure()
+        run: |
+          docker logs arc-test-vnc-layouts
+          docker logs arc-test-rdp-layouts
