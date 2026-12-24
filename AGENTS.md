@@ -26,8 +26,10 @@ in `docs/architecture.md`, `docs/protocols.md` and `docs/security.md`.
 - `crates/arc-ocr`: `OcrEngine` trait, the `tesseract` CLI wrapper (PNG on
   stdin, TSV on stdout), `find` (box grouping and matching) and `draw_marks`.
   Blocking only; callers run it on `spawn_blocking`.
-- `crates/arc-ssh`: `SshSession` (one command, `scp` up and down) and `Tunnel`
-  (`ssh -N -L`), all through the system `ssh`/`scp` with `BatchMode=yes`.
+- `arc-ssh`: `SshSession` (one command, `scp` up and down, directory list /
+  stat / text read-write / mkdir / remove / rename, `shell_quote`, and
+  `Tunnel`), all through the system `ssh`/`scp` with `BatchMode=yes`; also
+  `SshBackend` (`Protocol::Ssh`) for display-less SSH devices.
 - `crates/arc-store`: `devices.enc`, one JSON document sealed with
   XChaCha20-Poly1305; key from env, file, command hook, the OS keychain
   (`ARC_MASTER_KEY=keychain`) or a generated file. `config_dir()` is the one
@@ -85,7 +87,8 @@ when adding a tool:
 
 Facts that follow from the code, easy to get wrong:
 
-- Only `input`, `click_text`, `terminal`, `file_transfer` and a clipboard
+- Only `input`, `click_text`, `terminal`, `file_transfer`, mutating
+  `file_manage` actions (`write`, `mkdir`, `remove`, `rename`) and a clipboard
   write call `approve`; listing another capability in `require_approval`
   does nothing. An agent under `[agents.*]` uses only its own
   `require_approval`.

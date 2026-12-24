@@ -219,6 +219,7 @@ as the agent `anonymous`. Non-loopback binds without tokens are refused.
 | `recording_start` / `recording_stop` | QA recording of every input and screenshot | idempotent |
 | `terminal` | Run one command on the device over SSH | destructive |
 | `file_transfer` | Copy one file between the gateway's transfer directory and the device | destructive, idempotent |
+| `file_manage` | SSH file operations: list, stat, read/write text, mkdir, remove (never recursive), rename | destructive |
 | `reconnect` / `close_session` / `close_all_sessions` | Session lifecycle | idempotent |
 
 Only one live session can control a target at a time: a second agent that
@@ -368,6 +369,12 @@ host/user/port and allowlisted `ssh_options` directly.
   `bytes`. `local` is a file name inside the gateway's transfer directory;
   downloads may create subdirectories under it. A download is stopped after
   ten minutes or one gibibyte, and what it wrote until then is removed.
+- `file_manage` acts on one remote path: `list`, `stat`, `read` (default
+  64 KiB kept, at most 1 MiB), `write` (text at most 256 KiB, no NUL bytes),
+  `mkdir`, `remove` (file, symlink or empty directory; never recursive) or
+  `rename` with `to`. File policy globs apply to every path; mutating actions
+  (`write`, `mkdir`, `remove`, `rename`) ask for approval when `file_transfer`
+  requires it. All actions accept `idempotency_key`.
 
 ## REST API
 
@@ -397,6 +404,7 @@ route, and the REST `input` has no `return_screenshot`.
 | `POST` / `DELETE /api/sessions/{id}/recording` | POST body `{"dir": "..."}` (optional; a new or empty subdirectory of the recordings directory) | `recording_start` / `recording_stop` |
 | `POST /api/sessions/{id}/terminal` | `{"command": "uptime", "idempotency_key": "..."}` | `terminal` |
 | `POST /api/sessions/{id}/files` | `{"direction": "download", "remote": "/etc/hosts", "local": "hosts", "idempotency_key": "..."}` | `file_transfer` |
+| `POST /api/sessions/{id}/file_manage` | `{"action": "list", "path": "/etc", "idempotency_key": "..."}` | `file_manage` |
 | `ANY /mcp/{agent}` | MCP Streamable HTTP; the token must belong to `{agent}` | |
 
 ```sh

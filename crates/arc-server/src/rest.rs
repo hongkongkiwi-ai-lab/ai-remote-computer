@@ -22,6 +22,7 @@
 //! POST   /api/sessions/{id}/recording        DELETE stops it
 //! POST   /api/sessions/{id}/terminal         {"command": "uptime"}          (device with `ssh`)
 //! POST   /api/sessions/{id}/files            {"direction": "download", "remote": "/etc/hosts", "local": "hosts"}
+//! POST   /api/sessions/{id}/file_manage      {"action": "list", "path": "/etc"}
 //! ANY    /mcp/{agent}                        MCP Streamable HTTP, token must belong to {agent}
 //! ```
 
@@ -51,7 +52,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::app::{
-    Agent, App, ChangeReport, Expectation, ScreenDigest, TextMatch, TextMatches, frame_with_marks,
+    Agent, App, ChangeReport, Expectation, FileAction, FileReport, FileRequest, ScreenDigest,
+    TextMatch, TextMatches, frame_with_marks,
 };
 use crate::auth::Tokens;
 use crate::mcp::{
@@ -115,6 +117,7 @@ pub fn router(app: Arc<App>, tokens: Arc<Tokens>, rate_limit_per_minute: u32) ->
         )
         .route("/api/sessions/{id}/terminal", post(terminal))
         .route("/api/sessions/{id}/files", post(file_transfer))
+        .route("/api/sessions/{id}/file_manage", post(file_manage))
         .layer(DefaultBodyLimit::max(MAX_BODY));
     for agent in auth.agents() {
         let path = format!("/mcp/{agent}");
@@ -975,6 +978,94 @@ pub struct TransferBody {
     pub idempotency_key: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FileManageBody {
+    pub action: FileAction,
+    pub path: String,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+async fn file_manage(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    AxumJson(body): AxumJson<FileManageBody>,
+) -> Result<AxumJson<FileReport>, ApiError> {
+    let key = body.idempotency_key.clone();
+    let result = state
+        .app
+        .idempotent::<FileReport>(&agent, "rest.file_manage", &id, key.as_deref(), async {
+            let path = body.path.trim();
+            if path.is_empty() {
+                return Err(arc_core::Error::InvalidArgument(
+                    "`path` must not be empty".into(),
+                ));
+            }
+            state.app.check_file(&agent, &id, path)?;
+            if let Some(to) = body.to.as_deref().map(str::trim) {
+                if body.action == FileAction::Rename && to.is_empty() {
+                    return Err(arc_core::Error::InvalidArgument(
+                        "`to` must not be empty for rename".into(),
+                    ));
+                }
+                if !to.is_empty() {
+                    state.app.check_file(&agent, &id, to)?;
+                }
+            }
+            if body.action.is_mutating() {
+                let mut summary = format!("{} {path}", body.action.label());
+                if let Some(to) = body.to.as_deref().filter(|to| !to.is_empty()) {
+                    summary.push_str(&format!(" to {to}"));
+                }
+                if let Some(text) = body.text.as_deref() {
+                    summary.push_str(&format!(
+                        " with {:?}",
+                        text.chars().take(80).collect::<String>()
+                    ));
+                }
+                state
+                    .app
+                    .approve(
+                        &agent,
+                        &state.app.target(&id),
+                        Capability::FileTransfer,
+                        &summary,
+                        "POST /file_manage",
+                        &json!({
+                            "action": body.action,
+                            "path": path,
+                            "to": body.to,
+                            "text": body.text,
+                        }),
+                    )
+                    .await?;
+            }
+            state
+                .app
+                .file_manage(
+                    &agent,
+                    &id,
+                    FileRequest {
+                        action: body.action,
+                        path: path.to_owned(),
+                        to: body.to.clone(),
+                        text: body.text.clone(),
+                        max_bytes: body.max_bytes,
+                    },
+                )
+                .await
+        })
+        .await;
+    result.map(AxumJson).map_err(ApiError::from)
+}
+
 async fn file_transfer(
     Extension(agent): Extension<Agent>,
     State(state): State<HttpState>,
@@ -1488,6 +1579,16 @@ mod tests {
             &format!("/api/sessions/{id}/files"),
             Some(token),
             Some(r#"{"direction":"download","remote":"/etc/hosts","local":"hosts"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert!(String::from_utf8_lossy(&body).contains("no `ssh` option"));
+        let (status, body) = call(
+            &router,
+            "POST",
+            &format!("/api/sessions/{id}/file_manage"),
+            Some(token),
+            Some(r#"{"action":"list","path":"/etc"}"#.into()),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED);

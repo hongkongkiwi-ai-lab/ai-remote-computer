@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::app::{
-    Agent, App, ChangeReport, Expectation, ExpectationReport, ScreenDigest, TextMatch, TextMatches,
+    Agent, App, ChangeReport, Expectation, ExpectationReport, FileAction, FileReport, FileRequest,
+    ScreenDigest, TextMatch, TextMatches,
 };
 
 /// A repeated command that had no effect this many times is flagged.
@@ -398,6 +399,28 @@ pub enum TransferDirection {
     Upload,
     /// Copy from the device to the gateway.
     Download,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct FileManageArgs {
+    /// Session id returned by `connect`.
+    pub id: String,
+    /// What to do: `list`, `stat`, `read`, `write`, `mkdir`, `remove` (file/symlink/empty directory, never recursive) or `rename`.
+    pub action: FileAction,
+    /// Remote path on the device.
+    pub path: String,
+    /// New path for `rename`.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Text for `write` (at most 256 KiB, no NUL bytes).
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Bytes kept by `read` (default 65536, at most 1 MiB).
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+    /// Optional key: repeating the call with the same key replays the first result.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -1271,6 +1294,90 @@ impl ArcMcp {
             .map(Json)
             .map_err(mcp_error);
         self.typed("file_transfer", &args.id, started, result).await
+    }
+
+    #[tool(
+        name = "file_manage",
+        description = "Manage a remote path over the device's SSH connection (an `ssh` device or a device with an `ssh` option): list a directory, stat a path, read or write text (at most 256 KiB), make a directory, remove a file, symlink or empty directory (never recursive), or rename. File policy globs apply to every path; mutating actions can require approval.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn file_manage(
+        &self,
+        Parameters(args): Parameters<FileManageArgs>,
+    ) -> Result<Json<FileReport>, McpError> {
+        let started = Instant::now();
+        let key = args.idempotency_key.clone();
+        let result = self
+            .app
+            .idempotent(
+                &self.agent,
+                "mcp.file_manage",
+                &args.id,
+                key.as_deref(),
+                async {
+                    let path = args.path.trim();
+                    if path.is_empty() {
+                        return Err(Error::InvalidArgument("`path` must not be empty".into()));
+                    }
+                    self.app.check_file(&self.agent, &args.id, path)?;
+                    if let Some(to) = args.to.as_deref().map(str::trim) {
+                        if args.action == FileAction::Rename && to.is_empty() {
+                            return Err(Error::InvalidArgument(
+                                "`to` must not be empty for rename".into(),
+                            ));
+                        }
+                        if !to.is_empty() {
+                            self.app.check_file(&self.agent, &args.id, to)?;
+                        }
+                    }
+                    if args.action.is_mutating() {
+                        let target = self.app.target(&args.id);
+                        let mut summary = format!("{} {path}", args.action.label());
+                        if let Some(to) = args.to.as_deref().filter(|to| !to.is_empty()) {
+                            summary.push_str(&format!(" to {to}"));
+                        }
+                        if let Some(text) = args.text.as_deref() {
+                            summary.push_str(&format!(" with {:?}", excerpt(text)));
+                        }
+                        self.app
+                            .approve(
+                                &self.agent,
+                                &target,
+                                Capability::FileTransfer,
+                                &summary,
+                                "file_manage",
+                                &json!({
+                                    "action": args.action,
+                                    "path": path,
+                                    "to": args.to,
+                                    "text": args.text,
+                                }),
+                            )
+                            .await?;
+                    }
+                    self.app
+                        .file_manage(
+                            &self.agent,
+                            &args.id,
+                            FileRequest {
+                                action: args.action,
+                                path: path.to_owned(),
+                                to: args.to.clone(),
+                                text: args.text.clone(),
+                                max_bytes: args.max_bytes,
+                            },
+                        )
+                        .await
+                },
+            )
+            .await
+            .map(Json)
+            .map_err(mcp_error);
+        self.typed("file_manage", &args.id, started, result).await
     }
 
     #[tool(

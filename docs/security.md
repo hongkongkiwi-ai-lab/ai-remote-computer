@@ -47,8 +47,9 @@
   second agent connecting to the same address is refused with 403 until the
   first session closes.
 - **Approvals**: capabilities listed in `require_approval` wait for an HTTP
-  answer from a reviewer before `input`, `terminal`, `file_transfer` or a
-  clipboard write runs.
+  answer from a reviewer before `input`, `terminal`, `file_transfer`, mutating
+  `file_manage` actions (`write`, `mkdir`, `remove`, `rename`) or a clipboard
+  write runs.
   Anything but an explicit approval refuses the call (see below).
 - **MCP hosts** see `readOnlyHint`/`destructiveHint` annotations, so input can
   be gated behind user approval.
@@ -72,6 +73,12 @@
   option or a shell metacharacter on the way. A download is stopped after ten
   minutes or one gibibyte and its partial file removed, and the transfer
   directory and the files in it are readable by the gateway user only.
+- **`file_manage`** accepts only remote paths from the same inert character
+  set as `file_transfer` (no shell metacharacters, no leading `-`), rejects NUL
+  bytes and text above 256 KiB, and never removes directories recursively;
+  `remove` uses `rmdir` for an empty directory and `rm -f` otherwise. The file
+  policy globs apply to both paths of a `rename`, and mutating actions ask for
+  approval when `file_transfer` requires it.
 - **OCR** runs locally: the frame is encoded as PNG and piped into the
   `tesseract` binary on the gateway. Nothing is sent to a third party.
 
@@ -121,9 +128,9 @@
   the transfer paths, verbatim. `[approval] url` may be `http://`, and
   `[approval.headers]` sits in the config file as plain text: only point it at
   an endpoint you trust, over a network you trust.
-- **Only `input`, `click_text`, `terminal`, `file_transfer` and a clipboard
-  write ask for approval.** Listing another capability in `require_approval`
-  changes nothing.
+- **Only `input`, `click_text`, `terminal`, `file_transfer`, mutating
+  `file_manage` actions and a clipboard write ask for approval.** Listing
+  another capability in `require_approval` changes nothing.
 - **Recordings hold screen contents.** `recording_start` writes every
   screenshot and the commands of every input call to a fresh directory under
   the recordings directory, or to the relative subdirectory `dir` names below

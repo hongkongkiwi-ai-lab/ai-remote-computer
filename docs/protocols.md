@@ -184,8 +184,9 @@ reads empty until then.
 ## SSH (`ssh`)
 
 `ssh` is a device without a display: `connect` verifies non-interactive access
-with `ssh -o BatchMode=yes ... true` and `terminal` / `file_transfer` then run
-through the device's own SSH companion. The destination is `[user@]host`,
+with `ssh -o BatchMode=yes ... true` and `terminal`, `file_transfer` and
+`file_manage` then run through the device's own SSH companion. The destination
+is `[user@]host`,
 built from the endpoint's `username` and `host`; explicit `port` adds
 `Port=N` (default 22), and `ssh_options` adds only allowlisted `ssh` options
 (`IdentityFile`, `StrictHostKeyChecking`, `UserKnownHostsFile`, ...).

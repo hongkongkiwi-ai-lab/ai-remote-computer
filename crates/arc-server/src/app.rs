@@ -166,6 +166,88 @@ pub struct ScreenDigest {
     pub lines: Vec<DigestLine>,
 }
 
+/// What [`App::file_manage`] does on an SSH device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FileAction {
+    List,
+    Stat,
+    Read,
+    Write,
+    Mkdir,
+    Remove,
+    Rename,
+}
+
+impl FileAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            FileAction::List => "list",
+            FileAction::Stat => "stat",
+            FileAction::Read => "read",
+            FileAction::Write => "write",
+            FileAction::Mkdir => "mkdir",
+            FileAction::Remove => "remove",
+            FileAction::Rename => "rename",
+        }
+    }
+
+    pub fn is_mutating(self) -> bool {
+        !matches!(self, FileAction::List | FileAction::Stat | FileAction::Read)
+    }
+}
+
+/// Result of one file management action; only the fields of that action are set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FileReport {
+    pub action: FileAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+}
+
+/// Request for [`App::file_manage`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FileRequest {
+    pub action: FileAction,
+    pub path: String,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+}
+
+impl FileReport {
+    fn new(action: FileAction, path: &str) -> Self {
+        Self {
+            action,
+            path: Some(path.to_owned()),
+            to: None,
+            entries: None,
+            kind: None,
+            size: None,
+            text: None,
+            bytes: None,
+            truncated: None,
+        }
+    }
+}
+
 /// What a wait for a screen change found.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ChangeReport {
@@ -770,6 +852,69 @@ impl App {
             Direction::Upload => companion.ssh.upload(local, remote).await,
             Direction::Download => companion.ssh.download(remote, local).await,
         }
+    }
+
+    /// Manages one remote path over the device's SSH companion (list, stat,
+    /// read, write, mkdir, remove or rename). File allow/deny globs apply to
+    /// every path this touches.
+    pub async fn file_manage(
+        &self,
+        agent: &Agent,
+        id: &str,
+        request: FileRequest,
+    ) -> Result<FileReport> {
+        let path = request.path.trim();
+        if path.is_empty() {
+            return Err(Error::InvalidArgument("`path` must not be empty".into()));
+        }
+        self.check_file(agent, id, path)?;
+        if let Some(to) = request.to.as_deref().map(str::trim)
+            && !to.is_empty()
+        {
+            self.check_file(agent, id, to)?;
+        }
+        let (action, to) = (request.action, request.to.as_deref());
+        let (_, companion) = self.ssh(agent, id, Capability::FileTransfer)?;
+        let ssh = &companion.ssh;
+        let mut report = FileReport::new(action, path);
+        match action {
+            FileAction::List => {
+                let listing = ssh.list_dir(path).await?;
+                report.entries = Some(listing.entries);
+                report.truncated = Some(listing.truncated);
+            }
+            FileAction::Stat => {
+                let info = ssh.stat_path(path).await?;
+                report.kind = Some(info.kind);
+                report.size = info.size;
+            }
+            FileAction::Read => {
+                let content = ssh
+                    .read_file(path, request.max_bytes.unwrap_or(64 * 1024))
+                    .await?;
+                report.text = Some(content.text);
+                report.bytes = Some(content.bytes);
+                report.truncated = Some(content.truncated);
+            }
+            FileAction::Write => {
+                let text = request
+                    .text
+                    .as_deref()
+                    .ok_or_else(|| Error::InvalidArgument("`text` is required for write".into()))?;
+                report.bytes = Some(ssh.write_file(path, text).await?);
+            }
+            FileAction::Mkdir => ssh.make_dir(path).await?,
+            FileAction::Remove => ssh.remove_path(path).await?,
+            FileAction::Rename => {
+                let to = to
+                    .map(str::trim)
+                    .filter(|to| !to.is_empty())
+                    .ok_or_else(|| Error::InvalidArgument("`to` is required for rename".into()))?;
+                ssh.rename_path(path, to).await?;
+                report.to = Some(to.to_owned());
+            }
+        }
+        Ok(report)
     }
 
     /// The session's recent actions.

@@ -198,6 +198,37 @@ pub struct FileTransfer {
     pub bytes: u64,
 }
 
+/// One directory listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileListing {
+    pub entries: Vec<String>,
+    /// Names were cut off at the output limit.
+    pub truncated: bool,
+}
+
+/// What `stat` found at a remote path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteFileInfo {
+    /// `file`, `directory` or `symlink`.
+    pub kind: String,
+    /// Size in bytes for a regular file.
+    pub size: Option<u64>,
+}
+
+/// A remote file read as bytes-as-text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileContent {
+    pub text: String,
+    /// Bytes kept in `text` (the whole file unless `truncated`).
+    pub bytes: u64,
+    pub truncated: bool,
+}
+
+const FILE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest text accepted by [`SshSession::write_file`], to stay well below an
+/// argv limit and keep one request bounded.
+pub const MAX_WRITE_BYTES: usize = 256 * 1024;
+
 /// Builds an ssh target from a device with the `ssh` protocol: `[user@]host`,
 /// an explicit `port` as `Port=`, and the allowed `ssh_options` list.
 pub fn target_from_endpoint(endpoint: &Endpoint) -> Result<SshTarget> {
@@ -402,6 +433,148 @@ impl SshSession {
             remote: remote_path.to_owned(),
             bytes,
         })
+    }
+
+    /// Runs a remote file helper command and turns a non-zero exit into an error.
+    async fn file_run(
+        &self,
+        what: &str,
+        command: &str,
+        max_output_bytes: usize,
+    ) -> Result<CommandOutput> {
+        let output = self.run(command, FILE_TIMEOUT, max_output_bytes).await?;
+        if output.timed_out {
+            return Err(Error::Timeout(what.to_owned()));
+        }
+        if output.exit_code == Some(0) {
+            return Ok(output);
+        }
+        let detail = output
+            .stderr
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        Err(Error::Backend(if detail.is_empty() {
+            format!(
+                "{what} failed with exit status {}",
+                output
+                    .exit_code
+                    .map_or_else(|| "a signal".into(), |code| code.to_string())
+            )
+        } else {
+            format!("{what}: {detail}")
+        }))
+    }
+
+    /// Lists the entries of a remote directory (one name per line).
+    pub async fn list_dir(&self, remote_path: &str) -> Result<FileListing> {
+        check_remote_path(remote_path)?;
+        let path = shell_quote(remote_path);
+        let command = format!(
+            "if [ -d {path} ]; then LC_ALL=C ls -A1 {path}; else printf 'not a directory\\n' >&2; exit 2; fi"
+        );
+        let what = format!("list {remote_path}");
+        let output = self.file_run(&what, &command, 64 * 1024).await?;
+        Ok(FileListing {
+            entries: output
+                .stdout
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            truncated: output.truncated,
+        })
+    }
+
+    /// Reports whether a remote path is a file, directory or symlink and its size.
+    pub async fn stat_path(&self, remote_path: &str) -> Result<RemoteFileInfo> {
+        check_remote_path(remote_path)?;
+        let path = shell_quote(remote_path);
+        let command = format!(
+            "if [ -L {path} ]; then kind=symlink; elif [ -d {path} ]; then kind=directory; elif [ -f {path} ]; then kind=file; else printf 'missing\\n' >&2; exit 3; fi; printf '%s\\n' \"$kind\"; if [ \"$kind\" = file ]; then wc -c < {path}; fi"
+        );
+        let what = format!("stat {remote_path}");
+        let output = self.file_run(&what, &command, 256).await?;
+        let mut lines = output.stdout.lines();
+        let kind = lines.next().unwrap_or_default().trim().to_owned();
+        let size = lines
+            .next()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .and_then(|line| line.parse::<u64>().ok());
+        Ok(RemoteFileInfo { kind, size })
+    }
+
+    /// Reads a remote file; `max_bytes` caps the text kept (1 byte to 1 MiB).
+    pub async fn read_file(&self, remote_path: &str, max_bytes: usize) -> Result<FileContent> {
+        check_remote_path(remote_path)?;
+        let max_bytes = max_bytes.clamp(1, 1 << 20);
+        let command = format!("cat {}", shell_quote(remote_path));
+        let what = format!("read {remote_path}");
+        let output = self.file_run(&what, &command, max_bytes).await?;
+        let bytes = u64::try_from(output.stdout.len()).unwrap_or(u64::MAX);
+        Ok(FileContent {
+            text: output.stdout,
+            bytes,
+            truncated: output.truncated,
+        })
+    }
+
+    /// Replaces a small remote file with `text` (at most 256 KiB, no NUL bytes).
+    pub async fn write_file(&self, remote_path: &str, text: &str) -> Result<u64> {
+        check_remote_path(remote_path)?;
+        if text.contains('\0') {
+            return Err(Error::InvalidArgument(
+                "file text must not contain NUL bytes".into(),
+            ));
+        }
+        if text.len() > MAX_WRITE_BYTES {
+            return Err(Error::InvalidArgument(format!(
+                "file text is {} bytes, more than the {MAX_WRITE_BYTES}-byte write limit",
+                text.len()
+            )));
+        }
+        let command = format!(
+            "printf '%s' {} > {}",
+            shell_quote(text),
+            shell_quote(remote_path)
+        );
+        let what = format!("write {remote_path}");
+        self.file_run(&what, &command, 256).await?;
+        Ok(u64::try_from(text.len()).unwrap_or(u64::MAX))
+    }
+
+    /// Creates a remote directory and its parents.
+    pub async fn make_dir(&self, remote_path: &str) -> Result<()> {
+        check_remote_path(remote_path)?;
+        let command = format!("mkdir -p {}", shell_quote(remote_path));
+        let what = format!("mkdir {remote_path}");
+        self.file_run(&what, &command, 256).await?;
+        Ok(())
+    }
+
+    /// Removes a remote file, symlink or empty directory (never recursively).
+    pub async fn remove_path(&self, remote_path: &str) -> Result<()> {
+        check_remote_path(remote_path)?;
+        let path = shell_quote(remote_path);
+        let command = format!(
+            "if [ -d {path} ] && [ ! -L {path} ]; then rmdir {path}; else rm -f {path}; fi"
+        );
+        let what = format!("remove {remote_path}");
+        self.file_run(&what, &command, 256).await?;
+        Ok(())
+    }
+
+    /// Renames or moves a remote path.
+    pub async fn rename_path(&self, from: &str, to: &str) -> Result<()> {
+        check_remote_path(from)?;
+        check_remote_path(to)?;
+        let command = format!("mv {} {}", shell_quote(from), shell_quote(to));
+        let what = format!("rename {from} to {to}");
+        self.file_run(&what, &command, 256).await?;
+        Ok(())
     }
 
     /// Starts `ssh -N -L 127.0.0.1:<free port>:<remote_host>:<remote_port>`
@@ -1378,6 +1551,114 @@ mod tests {
         };
         assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
         assert!(!local.exists(), "the partial file was kept");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_operations_send_safe_remote_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("command");
+        let ssh = fake_bin(
+            dir.path(),
+            "ssh",
+            &format!(
+                r#"for last; do :; done
+printf '%s' "$last" > '{}'
+case "$last" in
+  *"ls -A1"*) printf 'one\ntwo\n' ;;
+  *"wc -c"*) printf 'file\n12\n' ;;
+  *"cat "*) printf 'hello' ;;
+esac"#,
+                log.display()
+            ),
+        );
+        let session = SshSession::with_binaries(
+            SshTarget::new("host"),
+            dir.path(),
+            ssh,
+            PathBuf::from("scp"),
+        );
+        let listing = session.list_dir("/tmp/x").await.unwrap();
+        assert_eq!(listing.entries, ["one", "two"]);
+        assert!(!listing.truncated);
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("LC_ALL=C ls -A1 '/tmp/x'")
+        );
+
+        let info = session.stat_path("/tmp/f").await.unwrap();
+        assert_eq!(info.kind, "file");
+        assert_eq!(info.size, Some(12));
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("wc -c < '/tmp/f'")
+        );
+
+        let content = session.read_file("/tmp/f", 1024).await.unwrap();
+        assert_eq!(content.text, "hello");
+        assert_eq!(content.bytes, 5);
+        assert!(!content.truncated);
+
+        let bytes = session.write_file("/tmp/f", "it's $(x)").await.unwrap();
+        assert_eq!(bytes, 9);
+        let command = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            command.contains("printf '%s' 'it'\\''s $(x)' > '/tmp/f'"),
+            "{command}"
+        );
+
+        session.make_dir("/tmp/d").await.unwrap();
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("mkdir -p '/tmp/d'")
+        );
+        session.remove_path("/tmp/f").await.unwrap();
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("rmdir '/tmp/f'")
+        );
+        session.rename_path("/tmp/f", "/tmp/g").await.unwrap();
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("mv '/tmp/f' '/tmp/g'")
+        );
+
+        assert!(matches!(
+            session.list_dir("/tmp/bad;path").await,
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            session.write_file("/tmp/f", "a\0b").await,
+            Err(Error::InvalidArgument(_))
+        ));
+        let big = "x".repeat(MAX_WRITE_BYTES + 1);
+        assert!(matches!(
+            session.write_file("/tmp/f", &big).await,
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_operations_report_remote_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_bin(dir.path(), "ssh", "printf 'missing\\n' >&2\nexit 2");
+        let session = SshSession::with_binaries(
+            SshTarget::new("host"),
+            dir.path(),
+            ssh,
+            PathBuf::from("scp"),
+        );
+        let err = session.list_dir("/tmp/x").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Backend(message) if message.contains("missing")),
+            "{err}"
+        );
     }
 
     #[test]
