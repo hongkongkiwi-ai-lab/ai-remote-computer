@@ -1,0 +1,27 @@
+[package]
+name = "arc-devices"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Terminal UI for the saved devices of ai-remote-computer"
+publish.workspace = true
+
+[[bin]]
+name = "arc-devices"
+path = "src/main.rs"
+
+[dependencies]
+arc-cli.workspace = true
+arc-core.workspace = true
+arc-store.workspace = true
+clap.workspace = true
+ratatui.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

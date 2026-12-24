@@ -37,6 +37,7 @@ in `docs/architecture.md`, `docs/protocols.md` and `docs/security.md`.
 - `crates/arc-server`: `App` (state, per-agent session ownership, SSH
   companion, OCR, approval and audit entry points), `ArcMcp` (tools), the REST
   router, bearer tokens, `approval.rs` (webhook client) and `audit.rs`.
+- `crates/arc-devices`: the `arc-devices` binary, a keyboard terminal UI (ratatui) over the device store: list, filter, add, edit, test (`arc probe`, then one screenshot) and remove. `probe.rs` repeats `commands::probe` because that one prints.
 - `crates/arc-cli`: the `arc` binary (`serve`, `devices`, `screenshot`,
   `probe`, `doctor`).
 - `fuzz/`: libFuzzer targets for the VNC decoders and other network parsers,
