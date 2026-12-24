@@ -420,7 +420,7 @@ posted to `/mcp/<agent>` counts; `/healthz` does not.
 |---|---|---|
 | `vnc` | VNC password, or none | RFB 3.3/3.7/3.8; Raw, CopyRect, Hextile, Zlib, Tight, ZRLE (option `encodings=` narrows or reorders them); desktop resize; UTF-8 clipboard. Option `security=auto\|vnc\|ard\|rsa\|srp\|none`; `rsa-pin=sha256:<digest>` pins a Screen Sharing Mac's RSA key. Transport: `tls=auto` (default) uses VeNCrypt X.509 when the server offers it; `tls-verify=accept-untrusted` (default) or `strict`; `tls-pin=sha256:<digest>` pins one self-signed certificate. Anonymous TLS (security type 18, and the TLSNone/TLSVNC/TLSPlain sub-types) is not supported. |
 | `ard` | Apple RSA, Apple SRP or Apple Remote Desktop user + password, or VNC password | macOS Screen Sharing with no extra install on the Mac. The `tls` options apply when the Mac offers VeNCrypt; otherwise tunnel it through an `ssh` option. |
-| `rdp` | User + password (CredSSP/NLA or TLS) | Classic bitmap graphics (works on every Windows/xrdp). Options: `domain`, `tls=strict` (default `accept-untrusted`), `width`/`height` (both, 640-8192) to request a desktop size, `layout` for the keyboard layout id sent to the server. |
+| `rdp` | User + password (CredSSP/NLA or TLS) | Classic bitmap graphics (works on every Windows/xrdp). Options: `domain`, `graphics=pipeline` (default) or `bitmap`, `tls=strict` (default `accept-untrusted`), `width`/`height` (both, 640-8192) to request a desktop size, `layout` for the keyboard layout id sent to the server. |
 | `rustdesk` | RustDesk password, server key | Drives an external `headless-client` (set `options.binary` or `ARC_RUSTDESK_CLIENT`). Option `server=host:port`. Experimental; no clipboard, no SSH companion. |
 
 Options shared by every protocol that has an SSH companion (`vnc`, `ard`,
@@ -606,7 +606,7 @@ live tests on Ubuntu.
 
 - VNC: cursor-shape encoding; Apple's encrypted record layer for Screen Sharing
   sessions.
-- RDP: graphics pipeline (MS-RDPEGFX) with an optional H.264 decoder.
+- RDP: an optional H.264 decoder for the graphics pipeline.
 - Non-US keyboard layouts for the protocols that lack them.
 
 ## License

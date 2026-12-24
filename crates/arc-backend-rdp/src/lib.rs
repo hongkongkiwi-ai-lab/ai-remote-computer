@@ -1,8 +1,9 @@
 //! Windows Remote Desktop backend built on IronRDP's client engine.
 //!
 //! The backend negotiates CredSSP (NLA) or TLS with the server, renders the
-//! classic bitmap graphics path (which needs no H.264 decoder), forwards pointer
-//! and keyboard input, and exchanges plain-text clipboard contents over CLIPRDR.
+//! graphics pipeline (MS-RDPEGFX, without H.264) or the classic bitmap path,
+//! forwards pointer and keyboard input, and exchanges plain-text clipboard
+//! contents over CLIPRDR.
 //! Unlike VNC, RDP pushes every desktop change, so a frame is always current and
 //! `refresh` simply returns the newest one.
 
@@ -242,6 +243,8 @@ pub struct RdpBackend {
     keyboard_layout: Option<u32>,
     /// Desktop size requested through Display Control when both are set.
     desktop: Option<(u16, u16)>,
+    /// Advertises the graphics pipeline (MS-RDPEGFX); without it the server sends classic bitmaps.
+    graphics_pipeline: bool,
     shared: Arc<Shared>,
     /// Text announced to the remote clipboard, served when the remote pastes.
     pending_paste: PendingPaste,
@@ -356,6 +359,15 @@ impl RdpBackend {
             }
             _ => None,
         };
+        let graphics_pipeline = match endpoint.option("graphics") {
+            None | Some("pipeline") => true,
+            Some("bitmap") => false,
+            Some(other) => {
+                return Err(Error::InvalidArgument(format!(
+                    "unknown rdp graphics option {other:?} (pipeline or bitmap)"
+                )));
+            }
+        };
         Ok(Self {
             host: endpoint.host.clone(),
             port,
@@ -368,6 +380,7 @@ impl RdpBackend {
                 None => None,
             },
             desktop,
+            graphics_pipeline,
             shared: Arc::new(Shared::new()),
             pending_paste: Arc::new(Mutex::new(None)),
             driver: Mutex::new(None),
@@ -390,8 +403,11 @@ impl RdpBackend {
             .with_platform(MajorPlatformType::WINDOWS)
             // Agents pass explicit credentials, so the server should not show a logon prompt.
             .with_autologon(true)
-            // The classic bitmap path works on every server and needs no H.264 decoder.
-            .with_graphics_pipeline(false)
+            // No H.264 decoder on any platform (IronRDP would otherwise use Media Foundation on
+            // Windows). Without one the pipeline advertises no AVC capability set, so the server
+            // keeps to codecs IronRDP decodes itself.
+            .with_h264_decoder(None)
+            .with_graphics_pipeline(self.graphics_pipeline)
             .with_clipboard(ClipboardType::Enable);
         if let Some(domain) = &self.domain {
             builder = builder.with_domain(domain.clone());
@@ -1184,5 +1200,21 @@ mod tests {
         assert_eq!(parse_layout(" 0X40C ").unwrap(), 0x40c);
         assert!(parse_layout("de").is_err());
         assert!(parse_layout("").is_err());
+    }
+
+    #[test]
+    fn graphics_option_selects_pipeline_or_bitmaps() {
+        let pipeline = |value: Option<&str>| {
+            let mut endpoint = Endpoint::new(Protocol::Rdp, "host");
+            endpoint.username = Some("user".into());
+            endpoint.password = Some(SecretString::new("secret"));
+            if let Some(value) = value {
+                endpoint.options.insert("graphics".into(), value.into());
+            }
+            RdpBackend::new(&endpoint).map(|backend| backend.graphics_pipeline)
+        };
+        assert!(pipeline(None).unwrap());
+        assert!(!pipeline(Some("bitmap")).unwrap());
+        assert!(pipeline(Some("avc")).is_err());
     }
 }

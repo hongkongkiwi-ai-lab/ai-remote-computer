@@ -89,11 +89,17 @@ jobs:
           ARC_TEST_RDP_USER: arc-test
           ARC_TEST_RDP_EXPECT: nla
           ARC_TEST_RDP_SHOT_DIR: ${{ runner.temp }}/arc-rdp-shots
-          # ironrdp logs the protocol the server selected for the session ("Server confirmed connection").
-          RUST_LOG: ironrdp=info
+          # ironrdp logs the protocol the server selected for the session ("Server confirmed connection");
+          # ironrdp_egfx confirms the graphics pipeline at debug level ("EGFX capabilities confirmed").
+          RUST_LOG: ironrdp_egfx=debug,ironrdp=info
         run: |
           status=0
-          cargo test -p arc-backend-rdp --test live_rdp -- --ignored --nocapture || status=$?
+          cargo test -p arc-backend-rdp --test live_rdp -- --ignored --nocapture | tee "$RUNNER_TEMP/arc-rdp-live.log" || status=$?
+          # The desktop must arrive over the graphics pipeline, not as classic bitmaps.
+          if ! grep -q 'EGFX capabilities confirmed' "$RUNNER_TEMP/arc-rdp-live.log"; then
+            echo "the graphics pipeline was not negotiated"
+            status=1
+          fi
           # The password is for this step only.
           echo "ARC_TEST_RDP_PASSWORD=" >> "$GITHUB_ENV"
           exit "$status"

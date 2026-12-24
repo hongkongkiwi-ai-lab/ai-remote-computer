@@ -104,9 +104,10 @@ see "Screen Sharing on the Mac" in the README.
 ## RDP (`rdp`)
 
 Implemented with the `ironrdp` client engine (connector, CredSSP, session
-loop, bitmap graphics, input, display control, CLIPRDR). The graphics pipeline
-(MS-RDPEGFX) is disabled, so the server uses the classic bitmap path and no
-H.264 decoder is needed.
+loop, bitmap or graphics-pipeline frames, input, display control, CLIPRDR).
+The graphics pipeline (MS-RDPEGFX) is on by default without a video codec:
+IronRDP advertises only the lossless capability set, so no H.264 decoder is
+needed; `graphics=bitmap` turns it off for a server that mishandles it.
 
 - **Credentials**: user and password are both required; the domain comes from
   the `domain` option. CredSSP (NLA) is used when the server offers it,
@@ -123,6 +124,11 @@ H.264 decoder is needed.
   in decimal (`1033`) or hex (`0x0409`), advertised to the server with the
   client information. It does not change how `arc` encodes keys: text still
   goes through Unicode events and shortcuts through US scan codes.
+- **Graphics**: `graphics=pipeline` (default) negotiates the graphics pipeline
+  (MS-RDPEGFX) with the lossless capability set only, so Windows sends surface
+  updates instead of classic bitmaps and no H.264 decoder is involved;
+  `graphics=bitmap` keeps the classic bitmap path. The session description
+  names the mode.
 - **Frames**: pushed by the server; `Image` (full) and `DesktopUpdate`
   (region) events update one framebuffer.
 - **Input**: mouse events with button flags; wheel as `VERTICAL_WHEEL` /
