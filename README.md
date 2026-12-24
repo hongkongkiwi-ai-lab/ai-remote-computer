@@ -151,6 +151,18 @@ arc probe 192.168.1.10                 # what a VNC / Screen Sharing server offe
 arc probe 10.0.0.5 --protocol rdp      # which security an RDP server picks
 ```
 
+### Manage the saved devices in a terminal UI
+
+`arc-devices` lists the devices of the same store as `arc devices` and adds, edits, tests and removes them with the keyboard, so there are no flags to remember:
+
+```sh
+cargo install --path crates/arc-devices
+arc-devices
+```
+
+`↑`/`↓` move · `a` add · `e` edit (a form: `Tab` next field, `Enter` or `Ctrl+S` save, `Esc` cancel) · `t` test (the `arc probe` report, then one screenshot in the temp directory, whose path goes to the status line) · `d` remove (`y` confirms) · `/` filter as you type (`Esc` clears it) · `Enter` details · `?` every key · `q` quit.
+It reads `ARC_CONFIG_DIR` and the master key like `arc`, works over SSH without a mouse, and never shows a password.
+
 ### MCP over stdio (Claude Desktop, Claude Code, Cursor, ...)
 
 ```json
@@ -543,6 +555,7 @@ crates/
   arc-policy/          Per-agent device allowlists, capability denies, approval rules
   arc-server/          App state, MCP tools, REST API, bearer tokens, audit log
   arc-cli/             The `arc` binary
+  arc-devices/         Terminal UI for the saved devices (list, add, edit, test, remove)
 fuzz/                  libFuzzer targets (VNC decoders and other network parsers)
 tests/fixtures/        Docker fixtures: Xvfb + x11vnc, xrdp
 ```
