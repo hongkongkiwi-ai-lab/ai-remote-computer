@@ -529,8 +529,9 @@ async fn testing_a_device_shows_the_probe_in_the_status_line_while_keys_still_wo
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
+    // Windows words its connection error at length; the status line must fit it.
     let mut ui = Ui::new(
-        100,
+        220,
         24,
         &[(
             "nas",
