@@ -92,6 +92,7 @@
   traffic is encrypted as far as the SSH host; otherwise use VNC on trusted
   networks. The legacy `None` authentication is only selected when the server
   offers nothing else and the device does not ask for a specific method.
+- **Apple's record layer**: macOS Screen Sharing sessions logged in through Apple's RSA (33) or SRP (36) type run in Apple's AES-128-CBC record layer with SHA-1 integrity over per-direction sequence numbers; a record that does not verify, or a Mac that does not confirm encryption, ends the session. Diffie-Hellman (30) sessions, VNC password sessions and `encryption=off` run in the clear unless tunnelled, and the session description says so.
 - **macOS Screen Sharing (ARD) Diffie-Hellman** uses a prime supplied by the
   server (the client accepts 512-bit to 4096-bit groups; current macOS sends
   4096-bit ones); the private exponent is random
