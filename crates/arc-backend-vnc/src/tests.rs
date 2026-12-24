@@ -12,10 +12,12 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use aes::cipher::{Array, BlockCipherDecrypt, KeyInit};
+use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use arc_core::Protocol;
 use arc_core::SecretString;
 use arc_core::backend::{ClipboardOp, Endpoint, SessionBackend};
@@ -30,18 +32,20 @@ use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPublicKey};
 use rsa::pkcs8::EncodePublicKey;
 use rsa::traits::PublicKeyParts;
 use rsa::{Pkcs1v15Encrypt, PrivateKey};
+use sha1::Sha1;
 use sha2::Sha512;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use crate::auth::vnc_auth_response;
 use crate::client::VncBackend;
+use crate::record;
 use crate::rfb::{
     CLIP_ACTION_CAPS, CLIP_ACTION_NOTIFY, CLIP_ACTION_PROVIDE, CLIP_ACTION_REQUEST,
-    CLIP_FORMAT_TEXT, ENC_COPYRECT, ENC_DESKTOP_SIZE, ENC_EXT_CLIPBOARD, ENC_EXT_DESKTOP_SIZE,
-    ENC_HEXTILE, ENC_LAST_RECT, ENC_RAW, ENC_TIGHT, ENC_ZLIB, ENC_ZRLE, MASK_LEFT, MASK_RIGHT,
-    MASK_WHEEL_UP,
+    CLIP_FORMAT_TEXT, ENC_APPLE_REKEY, ENC_COPYRECT, ENC_DESKTOP_SIZE, ENC_EXT_CLIPBOARD,
+    ENC_EXT_DESKTOP_SIZE, ENC_HEXTILE, ENC_LAST_RECT, ENC_RAW, ENC_TIGHT, ENC_ZLIB, ENC_ZRLE,
+    MASK_LEFT, MASK_RIGHT, MASK_WHEEL_UP,
 };
 
 const W: u16 = 8;
@@ -77,6 +81,8 @@ enum Logged {
     AnonTls(bool),
     /// One of Apple's account logins, which the mock served.
     AppleLogin(AppleLogin),
+    /// The client's `SetEncryption` message, by command: 1 asks for keys, 2 for decryption.
+    SetEncryption(u16),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,8 +109,10 @@ struct TestRect {
 enum Script {
     /// Deliver these rectangles with the next update request.
     Rects(Vec<TestRect>),
-    /// Send raw bytes right away.
+    /// Send raw bytes right away, in records once the record layer is on.
     Bytes(Vec<u8>),
+    /// Write to the socket as it is, records or not.
+    Wire(Vec<u8>),
     /// Announce a DesktopSize pseudo-rectangle and switch the full-frame size.
     Resize(u16, u16),
     /// Same through ExtendedDesktopSize with one screen.
@@ -112,6 +120,17 @@ enum Script {
     /// Replace the screen content used for full frames.
     Screen(Vec<u8>),
     Close,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Rekey {
+    /// Send the rekey and switch to records, as a Mac does.
+    #[default]
+    Confirm,
+    /// Send nothing back: the session must not then go on in the clear.
+    Never,
+    /// Send a rekey wrapped for another key, as something between the two would.
+    Miswrapped,
 }
 
 #[derive(Debug, Default)]
@@ -125,6 +144,11 @@ struct ServerConfig {
     spki_key: bool,
     /// Answer a correct SRP proof with a wrong one, as something posing as the Mac would.
     forges_proof: bool,
+    /// What the mock does when the client asks for the record layer.
+    rekey: Rekey,
+    /// Send a status notice in the clear between the client's switches and the rekey, as a
+    /// Mac may.
+    status_before_rekey: bool,
     extended_clipboard: bool,
     /// VeNCrypt sub-types offered when the client selects security type 19.
     vencrypt: Vec<u32>,
@@ -713,8 +737,10 @@ impl SrpServer {
         fields
     }
 
-    /// Checks the client's proof and makes the server's; `None` when the proof is wrong.
-    fn settle(&self, client_public: &[u8], proof: &[u8]) -> Option<Vec<u8>> {
+    /// Checks the client's proof and makes the server's, with the key the record layer's
+    /// rekey is wrapped under (the first 16 bytes of SHA-256 of the session key); `None` when
+    /// the proof is wrong.
+    fn settle(&self, client_public: &[u8], proof: &[u8]) -> Option<(Vec<u8>, [u8; 16])> {
         let modulus = BigUint::from_bytes_be(&from_hex(SRP_PRIME_HEX));
         let server_public = padded(self.public.to_bytes_be(), 512);
         let u = BigUint::from_bytes_be(&sha512(&[client_public, &server_public]));
@@ -742,20 +768,22 @@ impl SrpServer {
         if self.forged {
             server_proof[0] ^= 0xff;
         }
-        Some(server_proof)
+        let mut wrap_key = [0u8; 16];
+        wrap_key.copy_from_slice(&sha2::Sha256::digest(&key)[..16]);
+        Some((server_proof, wrap_key))
     }
 }
 
 /// SRP from the client's first message on. `carried` is the RSA envelope's framing (security
-/// type 33) instead of the bare one (36). Returns whether the proof was accepted; the caller
-/// sends the result word.
+/// type 33) instead of the bare one (36). Returns whether the proof was accepted and, then,
+/// the record layer's wrap key; the caller sends the result word.
 async fn serve_srp<S>(
     stream: &mut S,
     carried: bool,
     identity: &[u8],
     account: &(String, String),
     forged: bool,
-) -> bool
+) -> (bool, Option<[u8; 16]>)
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
@@ -782,13 +810,12 @@ where
     let mut cursor = Fields(&fields);
     let client_public = cursor.number().to_vec();
     let proof = cursor.opaque().to_vec();
-    let accepted = name == account.0.as_bytes()
-        && cursor.text() == SRP_OPTIONS
-        && srp.settle(&client_public, &proof).is_some();
-    if accepted {
-        let server_proof = srp.settle(&client_public, &proof).unwrap();
+    let settled = (name == account.0.as_bytes() && cursor.text() == SRP_OPTIONS)
+        .then(|| srp.settle(&client_public, &proof))
+        .flatten();
+    if let Some((server_proof, _)) = &settled {
         let mut reply = vec![64];
-        reply.extend_from_slice(&server_proof);
+        reply.extend_from_slice(server_proof);
         reply.push(16);
         reply.extend_from_slice(&[7; 16]);
         reply.extend_from_slice(&[0; 6]);
@@ -802,7 +829,148 @@ where
         // A refused proof ends the exchange with an empty envelope.
         stream.write_all(&sized(&[0; 6])).await.unwrap();
     }
-    accepted
+    (settled.is_some(), settled.map(|(_, wrap_key)| wrap_key))
+}
+
+/// The mock's sealing of what it sends: a `u16` length, then AES-128-CBC over the body
+/// length, the body, zero filler and SHA-1 of the sequence number and everything before it,
+/// with one chain for the whole session. Written here from the notes, independent of the
+/// client's sealer.
+struct MockRecords {
+    key: [u8; 16],
+    chain: [u8; 16],
+    sequence: u32,
+}
+
+impl MockRecords {
+    fn new(keys: record::RecordKeys) -> Self {
+        let (key, iv) = keys.into_parts();
+        Self {
+            key,
+            chain: iv,
+            sequence: 0,
+        }
+    }
+
+    fn seal(&mut self, body: &[u8], wire: &mut Vec<u8>) {
+        for part in body.chunks(65_498) {
+            let size = (22 + part.len()).div_ceil(16) * 16;
+            let mut plain = vec![0u8; size];
+            plain[..2].copy_from_slice(&(part.len() as u16).to_be_bytes());
+            plain[2..2 + part.len()].copy_from_slice(part);
+            let hashed: Vec<u8> = self
+                .sequence
+                .to_be_bytes()
+                .iter()
+                .chain(&plain[..size - 20])
+                .copied()
+                .collect();
+            plain[size - 20..].copy_from_slice(&Sha1::digest(hashed));
+            let cipher = aes::Aes128::new(&Array::from(self.key));
+            for block in plain.as_chunks_mut::<16>().0 {
+                for (byte, previous) in block.iter_mut().zip(self.chain) {
+                    *byte ^= previous;
+                }
+                let mut buffer = Array::from(<[u8; 16]>::try_from(&block[..]).unwrap());
+                cipher.encrypt_block(&mut buffer);
+                block.copy_from_slice(&buffer);
+                self.chain.copy_from_slice(block);
+            }
+            wire.extend_from_slice(&(size as u16).to_be_bytes());
+            wire.extend_from_slice(&plain);
+            self.sequence += 1;
+        }
+    }
+}
+
+/// The mock's connection after the login: the socket itself until the rekey, then the record
+/// layer over it. The mock seals what it sends itself and reads what the client sends with
+/// the client's own opener.
+struct Link {
+    socket: WriteHalf<TcpStream>,
+    /// The socket itself, read while the session is in the clear; it moves into the
+    /// record reader once that is up.
+    plain: Option<ReadHalf<TcpStream>>,
+    login_key: Option<[u8; 16]>,
+    rekey: Rekey,
+    status_before_rekey: bool,
+    records: Option<MockRecords>,
+    reader: Option<record::RecordReader<ReadHalf<TcpStream>>>,
+}
+
+impl Link {
+    fn clear(
+        socket: TcpStream,
+        login_key: Option<[u8; 16]>,
+        rekey: Rekey,
+        status_before_rekey: bool,
+    ) -> Self {
+        let (plain, socket) = tokio::io::split(socket);
+        Self {
+            socket,
+            plain: Some(plain),
+            login_key,
+            rekey,
+            status_before_rekey,
+            records: None,
+            reader: None,
+        }
+    }
+
+    /// Writes, in records once the record layer is on.
+    async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let Some(records) = &mut self.records else {
+            return self.socket.write_all(bytes).await;
+        };
+        let mut wire = Vec::new();
+        records.seal(bytes, &mut wire);
+        self.socket.write_all(&wire).await
+    }
+
+    /// The rekey, in the clear, then records both ways.
+    async fn rekey(&mut self, wrap: [u8; 16]) {
+        let mut key = [0u8; 16];
+        let mut iv = [0u8; 16];
+        getrandom::fill(&mut key).unwrap();
+        getrandom::fill(&mut iv).unwrap();
+        let keys = record::RecordKeys::new(key, iv);
+        let wrap = if self.rekey == Rekey::Miswrapped {
+            let mut other = wrap;
+            other[0] ^= 0xff;
+            other
+        } else {
+            wrap
+        };
+        let cipher = aes::Aes128::new(&Array::from(wrap));
+        let mut body = 1u32.to_be_bytes().to_vec();
+        for block in [key, iv] {
+            let mut wrapped = Array::from(block);
+            cipher.encrypt_block(&mut wrapped);
+            body.extend(wrapped);
+        }
+        if self.status_before_rekey {
+            let status = vec![0x14, 0, 0, 4, 0, 1, 0, 12];
+            self.socket.write_all(&status).await.unwrap();
+        }
+        let update = update(&[rect(0, 0, 0, 0, ENC_APPLE_REKEY, body)]);
+        self.socket.write_all(&update).await.unwrap();
+        self.reader = Some(record::RecordReader::new(self.plain.take().unwrap(), keys));
+        self.records = Some(MockRecords::new(keys));
+    }
+}
+
+impl AsyncRead for Link {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(reader) = &mut this.reader {
+            return Pin::new(reader).poll_read(cx, buf);
+        }
+        Pin::new(this.plain.as_mut().unwrap()).poll_read(cx, buf)
+    }
 }
 
 async fn serve(
@@ -822,6 +990,8 @@ async fn serve(
     };
 
     let mut rejected = config.reject_reason.is_some();
+    // The key the record layer's rekey is wrapped under, for the logins that leave one.
+    let mut login_key = None;
     match chosen {
         1 => {}
         2 => {
@@ -899,12 +1069,12 @@ async fn serve(
                     let wrapped = &body[130..];
                     assert_eq!(body.len(), 130 + key.size());
                     assert_eq!(&body[128..130], &(wrapped.len() as u16).to_le_bytes());
-                    let plain = aes_ecb_decrypt(
-                        &key.decrypt(Pkcs1v15Encrypt, wrapped).unwrap(),
-                        &body[..128],
-                    );
+                    // The viewer's key that wrapped the credentials is the login key.
+                    let login = key.decrypt(Pkcs1v15Encrypt, wrapped).unwrap();
+                    let plain = aes_ecb_decrypt(&login, &body[..128]);
                     rejected |= credential(&plain[0..64]) != account.0
                         || credential(&plain[64..128]) != account.1;
+                    login_key = Some(<[u8; 16]>::try_from(&login[..]).unwrap());
                     stream.write_all(&0u32.to_be_bytes()).await.unwrap();
                     push(Logged::AppleLogin(AppleLogin::RsaPassword));
                 }
@@ -913,9 +1083,10 @@ async fn serve(
                     let len = usize::from(u16::from_be_bytes([body[0], body[1]]));
                     let identity = key.decrypt(Pkcs1v15Encrypt, &body[2..2 + len]).unwrap();
                     let (identity, _) = Fields(&identity).split(4);
-                    rejected |=
-                        !serve_srp(&mut stream, true, identity, &account, config.forges_proof)
-                            .await;
+                    let (accepted, wrap_key) =
+                        serve_srp(&mut stream, true, identity, &account, config.forges_proof).await;
+                    rejected |= !accepted;
+                    login_key = wrap_key;
                     push(Logged::AppleLogin(AppleLogin::RsaSrp));
                 }
                 other => panic!("unexpected RSA envelope kind {other}"),
@@ -928,8 +1099,10 @@ async fn serve(
             // The type byte went out in one write with the first message.
             let first = read_sized(&mut stream).await;
             let (identity, _) = Fields(&first).split(4);
-            rejected |=
-                !serve_srp(&mut stream, false, identity, &account, config.forges_proof).await;
+            let (accepted, wrap_key) =
+                serve_srp(&mut stream, false, identity, &account, config.forges_proof).await;
+            rejected |= !accepted;
+            login_key = wrap_key;
             push(Logged::AppleLogin(AppleLogin::Srp));
         }
         _ => {}
@@ -943,8 +1116,9 @@ async fn serve(
         return;
     }
     stream.write_all(&0u32.to_be_bytes()).await.unwrap();
+    let mut link = Link::clear(stream, login_key, config.rekey, config.status_before_rekey);
     let mut shared = [0u8; 1];
-    stream.read_exact(&mut shared).await.unwrap();
+    link.read_exact(&mut shared).await.unwrap();
 
     let (mut width, mut height) = (W, H);
     let mut screen = pattern(W, H);
@@ -953,7 +1127,7 @@ async fn serve(
     init.extend_from_slice(&[16, 16, 0, 1, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0]);
     init.extend_from_slice(&4u32.to_be_bytes());
     init.extend_from_slice(b"mock");
-    stream.write_all(&init).await.unwrap();
+    link.send(&init).await.unwrap();
 
     let full_frame = |screen: &[u8], width: u16, height: u16| {
         update(&[rect(0, 0, width, height, ENC_RAW, screen.to_vec())])
@@ -966,7 +1140,12 @@ async fn serve(
             message = script.recv() => match message {
                 None | Some(Script::Close) => break,
                 Some(Script::Bytes(bytes)) => {
-                    if stream.write_all(&bytes).await.is_err() {
+                    if link.send(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Script::Wire(bytes)) => {
+                    if link.socket.write_all(&bytes).await.is_err() {
                         break;
                     }
                 }
@@ -975,7 +1154,7 @@ async fn serve(
                     if incremental_pending {
                         incremental_pending = false;
                         let rects: Vec<TestRect> = queued.drain(..).collect();
-                        if stream.write_all(&update(&rects)).await.is_err() {
+                        if link.send(&update(&rects)).await.is_err() {
                             break;
                         }
                     }
@@ -988,7 +1167,7 @@ async fn serve(
                     (width, height) = (w, h);
                     screen = pattern(w, h);
                     let bytes = update(&[rect(0, 0, w, h, ENC_DESKTOP_SIZE, Vec::new())]);
-                    if stream.write_all(&bytes).await.is_err() {
+                    if link.send(&bytes).await.is_err() {
                         break;
                     }
                 }
@@ -999,26 +1178,26 @@ async fn serve(
                     let screen = [1u32.to_be_bytes().to_vec(), vec![0; 4], w.to_be_bytes().to_vec(), h.to_be_bytes().to_vec(), vec![0; 4]].concat();
                     let data = [vec![1, 0, 0, 0], screen].concat();
                     let bytes = update(&[rect(0, 0, w, h, ENC_EXT_DESKTOP_SIZE, data)]);
-                    if stream.write_all(&bytes).await.is_err() {
+                    if link.send(&bytes).await.is_err() {
                         break;
                     }
                 }
             },
-            kind = stream.read_u8() => {
+            kind = link.read_u8() => {
                 let Ok(kind) = kind else { break; };
                 let mut rest = [0u8; 1024];
                 match kind {
                     0 => {
-                        if stream.read_exact(&mut rest[..19]).await.is_err() {
+                        if link.read_exact(&mut rest[..19]).await.is_err() {
                             break;
                         }
                     }
                     2 => {
-                        if stream.read_exact(&mut rest[..3]).await.is_err() {
+                        if link.read_exact(&mut rest[..3]).await.is_err() {
                             break;
                         }
                         let n = usize::from(u16::from_be_bytes([rest[1], rest[2]]));
-                        if stream.read_exact(&mut rest[..n * 4]).await.is_err() {
+                        if link.read_exact(&mut rest[..n * 4]).await.is_err() {
                             break;
                         }
                         let list: Vec<i32> = rest[..n * 4].as_chunks::<4>().0.iter().map(|b| i32::from_be_bytes(*b)).collect();
@@ -1027,13 +1206,13 @@ async fn serve(
                             let mut caps_body = (CLIP_ACTION_CAPS | CLIP_FORMAT_TEXT).to_be_bytes().to_vec();
                             caps_body.extend_from_slice(&(1u32 << 20).to_be_bytes());
                             let caps = cut_text_extended(&caps_body);
-                            if stream.write_all(&caps).await.is_err() {
+                            if link.send(&caps).await.is_err() {
                                 break;
                             }
                         }
                     }
                     3 => {
-                        if stream.read_exact(&mut rest[..9]).await.is_err() {
+                        if link.read_exact(&mut rest[..9]).await.is_err() {
                             break;
                         }
                         let incremental = rest[0] != 0;
@@ -1047,33 +1226,58 @@ async fn serve(
                         } else {
                             full_frame(&screen, width, height)
                         };
-                        if stream.write_all(&bytes).await.is_err() {
+                        if link.send(&bytes).await.is_err() {
                             break;
                         }
                     }
                     4 => {
                         // down-flag, two padding bytes, then a 32-bit keysym.
-                        if stream.read_exact(&mut rest[..7]).await.is_err() {
+                        if link.read_exact(&mut rest[..7]).await.is_err() {
                             break;
                         }
                         push(Logged::Key { down: rest[0] != 0, keysym: u32::from_be_bytes([rest[3], rest[4], rest[5], rest[6]]) });
                     }
                     5 => {
-                        if stream.read_exact(&mut rest[..5]).await.is_err() {
+                        if link.read_exact(&mut rest[..5]).await.is_err() {
                             break;
                         }
                         push(Logged::Pointer { mask: rest[0], x: u16::from_be_bytes([rest[1], rest[2]]), y: u16::from_be_bytes([rest[3], rest[4]]) });
                     }
                     6 => {
-                        if stream.read_exact(&mut rest[..7]).await.is_err() {
+                        if link.read_exact(&mut rest[..7]).await.is_err() {
                             break;
                         }
                         let raw = i32::from_be_bytes([rest[3], rest[4], rest[5], rest[6]]);
                         let mut data = vec![0u8; raw.unsigned_abs() as usize];
-                        if stream.read_exact(&mut data).await.is_err() {
+                        if link.read_exact(&mut data).await.is_err() {
                             break;
                         }
                         push(if raw >= 0 { Logged::CutText(data) } else { Logged::CutTextExtended(data) });
+                    }
+                    0x12 => {
+                        // SetEncryption: a pad byte, the command, then its words.
+                        if link.read_exact(&mut rest[..3]).await.is_err() {
+                            break;
+                        }
+                        let command = u16::from_be_bytes([rest[1], rest[2]]);
+                        // Command 1 names one method in 8 bytes; command 2 says "on" in 4.
+                        let words = if command == 1 { 8 } else { 4 };
+                        if link.read_exact(&mut rest[..words]).await.is_err() {
+                            break;
+                        }
+                        let expected: &[u8] = if command == 1 {
+                            &[0, 1, 0, 1, 0, 0, 0, 1]
+                        } else {
+                            &[0, 1, 0, 0]
+                        };
+                        assert_eq!(&rest[..words], expected, "SetEncryption {command}");
+                        push(Logged::SetEncryption(command));
+                        if command == 2
+                            && link.rekey != Rekey::Never
+                            && let Some(wrap) = link.login_key
+                        {
+                            link.rekey(wrap).await;
+                        }
                     }
                     _ => break,
                 }
@@ -1785,7 +1989,9 @@ async fn tls_off_keeps_to_the_plain_handshake() {
     backend.connect().await.expect("connect");
     assert_eq!(pixel(&backend.frame().unwrap(), 3, 2), [48, 32, 128]);
     assert!(
-        backend.describe().contains("RFB 3.8, VNC Authentication)"),
+        backend
+            .describe()
+            .contains("RFB 3.8, VNC Authentication, no session encryption)"),
         "{}",
         backend.describe()
     );
@@ -1812,7 +2018,9 @@ async fn auto_connects_again_in_the_clear_when_vencrypt_has_no_usable_sub_type()
     let backend = connect(&server, Some("secret"), None).await;
     assert_eq!(pixel(&backend.frame().unwrap(), 3, 2), [48, 32, 128]);
     assert!(
-        backend.describe().contains("VNC Authentication)"),
+        backend
+            .describe()
+            .contains("VNC Authentication, no session encryption)"),
         "{}",
         backend.describe()
     );
@@ -1921,6 +2129,12 @@ async fn anonymous_tls_starts_the_handshake_right_after_the_type() {
     assert_eq!(server.log(), vec![Logged::AnonTls(true)]);
 }
 
+/// How a session's description ends when Apple's record layer is on.
+const ENCRYPTED_RSA: &str =
+    "Apple RSA authentication, session encryption: Apple record layer (AES-128-CBC))";
+const ENCRYPTED_SRP: &str =
+    "Apple SRP authentication, session encryption: Apple record layer (AES-128-CBC))";
+
 fn with(mut endpoint: Endpoint, key: &str, value: &str) -> Endpoint {
     endpoint.options.insert(key.into(), value.into());
     endpoint
@@ -1950,11 +2164,24 @@ async fn the_rsa_login_carries_srp_when_the_server_offers_it() {
     let backend = connect(&server, Some("s3cret"), Some("alice")).await;
     assert_eq!(pixel(&backend.frame().unwrap(), 3, 2), [48, 32, 128]);
     assert!(
-        backend.describe().contains("Apple RSA authentication)"),
+        backend.describe().contains(ENCRYPTED_RSA),
         "{}",
         backend.describe()
     );
     assert_eq!(apple_login(&server), Some(AppleLogin::RsaSrp));
+    // The Mac took both switches in the clear, sent its key, and everything after that
+    // came in records: the encodings, the frame request, and what the input below is.
+    let log = server.log();
+    let at = |entry: &dyn Fn(&Logged) -> bool| log.iter().position(entry);
+    let login = at(&|e| matches!(e, Logged::AppleLogin(_))).unwrap();
+    let first = at(&|e| e == &Logged::SetEncryption(1)).unwrap();
+    let second = at(&|e| e == &Logged::SetEncryption(2)).unwrap();
+    let encodings = at(&|e| matches!(e, Logged::Encodings(_))).unwrap();
+    let request = at(&|e| matches!(e, Logged::UpdateRequest { .. })).unwrap();
+    assert!(
+        login < first && first < second && second < encodings && encodings < request,
+        "{log:?}"
+    );
     // The session runs as after any other login.
     backend
         .input(&[InputEvent::Move { x: 2, y: 1 }])
@@ -1976,7 +2203,7 @@ async fn the_rsa_login_wraps_the_credentials_when_the_server_offers_no_srp() {
     let backend = connect(&server, Some("s3cret"), Some("alice")).await;
     assert_eq!(pixel(&backend.frame().unwrap(), 3, 2), [48, 32, 128]);
     assert!(
-        backend.describe().contains("Apple RSA authentication)"),
+        backend.describe().contains(ENCRYPTED_RSA),
         "{}",
         backend.describe()
     );
@@ -2005,7 +2232,7 @@ async fn the_srp_login_sends_its_first_message_with_the_type_byte() {
     let backend = connect(&server, Some("s3cret"), Some("alice")).await;
     assert_eq!(pixel(&backend.frame().unwrap(), 3, 2), [48, 32, 128]);
     assert!(
-        backend.describe().contains("Apple SRP authentication)"),
+        backend.describe().contains(ENCRYPTED_SRP),
         "{}",
         backend.describe()
     );
@@ -2515,4 +2742,234 @@ async fn the_encodings_option_decides_what_is_advertised() {
         ),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn the_diffie_hellman_login_stays_in_the_clear_and_says_so() {
+    let server = start(mac(vec![30, 33, 36])).await;
+    let device = with(
+        endpoint(&server, Some("s3cret"), Some("alice")),
+        "security",
+        "ard",
+    );
+    let backend = connect_endpoint(&device).await;
+    assert!(
+        backend.describe().contains(
+            "Apple Remote Desktop authentication, no session encryption (Diffie-Hellman login))"
+        ),
+        "{}",
+        backend.describe()
+    );
+    // Nothing asked for the record layer, and input and updates go on in the clear.
+    backend
+        .input(&[InputEvent::Move { x: 2, y: 1 }])
+        .await
+        .unwrap();
+    wait_until(|| {
+        server
+            .log()
+            .iter()
+            .any(|entry| matches!(entry, Logged::Pointer { x: 2, y: 1, .. }))
+    })
+    .await;
+    assert!(
+        server
+            .log()
+            .iter()
+            .all(|entry| !matches!(entry, Logged::SetEncryption(_)))
+    );
+    backend.disconnect().await;
+}
+
+#[tokio::test]
+async fn encryption_off_leaves_an_rsa_session_in_the_clear_and_says_so() {
+    let server = start(mac(vec![33, 36])).await;
+    let device = with(
+        endpoint(&server, Some("s3cret"), Some("alice")),
+        "encryption",
+        "off",
+    );
+    let backend = connect_endpoint(&device).await;
+    assert!(
+        backend
+            .describe()
+            .contains("Apple RSA authentication, no session encryption (encryption=off))"),
+        "{}",
+        backend.describe()
+    );
+    assert_eq!(pixel(&backend.frame().unwrap(), 3, 2), [48, 32, 128]);
+    backend
+        .input(&[InputEvent::Move { x: 2, y: 1 }])
+        .await
+        .unwrap();
+    wait_until(|| {
+        server
+            .log()
+            .iter()
+            .any(|entry| matches!(entry, Logged::Pointer { x: 2, y: 1, .. }))
+    })
+    .await;
+    assert!(
+        server
+            .log()
+            .iter()
+            .all(|entry| !matches!(entry, Logged::SetEncryption(_)))
+    );
+    backend.disconnect().await;
+    // Anything but `required` or `off` is refused when the backend is built.
+    let error = VncBackend::new(&with(
+        endpoint(&server, None, None),
+        "encryption",
+        "sometimes",
+    ))
+    .err()
+    .map(|e| e.to_string())
+    .unwrap_or_default();
+    assert!(
+        error.contains("unknown vnc encryption option \"sometimes\" (required or off)"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_confirm_encryption_ends_the_session() {
+    let server = start(ServerConfig {
+        rekey: Rekey::Never,
+        ..mac(vec![33, 36])
+    })
+    .await;
+    let backend = VncBackend::new(&endpoint(&server, Some("s3cret"), Some("alice"))).unwrap();
+    let error = backend.connect().await.err().expect("refused");
+    assert!(matches!(error, Error::Timeout(_)), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("timed out waiting for session encryption to start"),
+        "{error}"
+    );
+    // The mock saw the two switches and nothing else: no encodings, no frame request and
+    // no frame went on in the clear.
+    let log = server.log();
+    assert_eq!(
+        log.iter()
+            .filter(|entry| matches!(entry, Logged::SetEncryption(_)))
+            .count(),
+        2
+    );
+    assert!(
+        log.iter()
+            .all(|entry| matches!(entry, Logged::AppleLogin(_) | Logged::SetEncryption(_))),
+        "{log:?}"
+    );
+    // Nothing was drawn: the framebuffer is still the blank one from the handshake.
+    assert_eq!(backend.frame().unwrap().generation, 0);
+    assert!(backend.traffic().is_empty());
+}
+
+#[tokio::test]
+async fn records_that_do_not_verify_end_the_session() {
+    let server = start(mac(vec![33, 36])).await;
+    let backend = connect(&server, Some("s3cret"), Some("alice")).await;
+    let shown = backend.frame().unwrap().generation;
+    // A record sealed with other keys, as something between the two would send after a
+    // rekey of its own: the checksum does not check out and the session ends.
+    let other = record::RecordKeys::new([7; 16], [9; 16]);
+    let mut wire = Vec::new();
+    record::Sealer::new(other).seal(b"a frame that is not the Mac's", &mut wire);
+    server.send(Script::Wire(wire));
+    tokio::time::timeout(Duration::from_secs(5), backend.wait_until_closed())
+        .await
+        .expect("closes");
+    let error = backend.last_error().expect("an error").to_string();
+    assert!(error.contains("checksum mismatch in record 1"), "{error}");
+    // The last frame stays what it was, and nothing more is asked for.
+    assert_eq!(backend.frame().unwrap().generation, shown);
+    assert!(backend.refresh(Duration::from_secs(1)).await.is_err());
+}
+
+#[tokio::test]
+async fn a_rekey_wrapped_for_another_key_ends_the_session_without_a_frame() {
+    // The rekey carries no proof of its own, so a wrong wrap key only shows once the
+    // records do not check out: the session ends either way, before anything is shown.
+    let server = start(ServerConfig {
+        rekey: Rekey::Miswrapped,
+        ..mac(vec![36])
+    })
+    .await;
+    let backend = VncBackend::new(&endpoint(&server, Some("s3cret"), Some("alice"))).unwrap();
+    let error = backend.connect().await.err().expect("refused");
+    assert!(
+        matches!(
+            error,
+            Error::ConnectionClosed(_) | Error::Io(_) | Error::Protocol(_)
+        ),
+        "{error}"
+    );
+    assert_eq!(backend.frame().unwrap().generation, 0);
+    assert!(backend.traffic().is_empty());
+}
+
+#[tokio::test]
+async fn anything_but_records_after_the_rekey_ends_the_session() {
+    for (wire, expected) in [
+        // A length that is not a whole block.
+        (vec![0, 5, 0, 0, 0], "record of 5 bytes"),
+        // A frame in the clear: its first two bytes read as a record of length 0.
+        (vec![0, 0, 0, 1, 0, 0], "record of 0 bytes"),
+    ] {
+        let server = start(mac(vec![33, 36])).await;
+        let backend = connect(&server, Some("s3cret"), Some("alice")).await;
+        let shown = backend.frame().unwrap().generation;
+        server.send(Script::Wire(wire.clone()));
+        server.send(Script::Close);
+        tokio::time::timeout(Duration::from_secs(5), backend.wait_until_closed())
+            .await
+            .expect("closes");
+        let error = backend.last_error().expect("an error").to_string();
+        assert!(error.contains(expected), "{wire:?}: {error}");
+        // The last frame stays what it was, and no request goes on in the clear.
+        assert_eq!(backend.frame().unwrap().generation, shown);
+        assert!(
+            backend.refresh(Duration::from_secs(1)).await.is_err(),
+            "{wire:?}"
+        );
+    }
+
+    // A record that does not arrive whole is waited for; the stream ending inside one ends
+    // the session, here with the mock's reset since it had answers of ours unread.
+    let server = start(mac(vec![33, 36])).await;
+    let backend = connect(&server, Some("s3cret"), Some("alice")).await;
+    server.send(Script::Wire(vec![0, 32, 1, 2, 3]));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(backend.last_error().is_none(), "waits for the rest");
+    server.send(Script::Close);
+    tokio::time::timeout(Duration::from_secs(5), backend.wait_until_closed())
+        .await
+        .expect("closes");
+    assert!(
+        matches!(backend.last_error(), Some(Error::ConnectionClosed(_))),
+        "{:?}",
+        backend.last_error()
+    );
+}
+
+#[tokio::test]
+async fn status_notices_are_stepped_over_in_and_out_of_the_record_layer() {
+    // A Mac may send one in the clear between the switches and the rekey, and sends its
+    // heartbeat inside the record layer.
+    let server = start(ServerConfig {
+        status_before_rekey: true,
+        ..mac(vec![36])
+    })
+    .await;
+    let backend = connect(&server, Some("s3cret"), Some("alice")).await;
+    assert!(backend.describe().contains(ENCRYPTED_SRP));
+    server.send(Script::Bytes(vec![0x14, 0, 0, 4, 0, 1, 0, 4]));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(backend.last_error().is_none(), "still connected");
+    backend
+        .refresh(Duration::from_secs(5))
+        .await
+        .expect("the session is still up");
+    backend.disconnect().await;
 }

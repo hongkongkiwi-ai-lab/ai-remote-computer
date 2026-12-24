@@ -6,7 +6,8 @@
 //! Authentication: None, VNC Authentication (DES) and Apple's logins for macOS Screen
 //! Sharing, the Diffie-Hellman "ARD" scheme (security type 30), the RSA envelope (33) and
 //! SRP (36), over TCP or over TLS negotiated with VeNCrypt (security type 19) or anonymous
-//! TLS (type 18).
+//! TLS (type 18). After the RSA and SRP logins the session runs in Apple's encrypted record
+//! layer (`record`).
 
 mod apple;
 #[doc(hidden)]
@@ -16,6 +17,8 @@ pub mod client;
 #[doc(hidden)]
 pub mod decode;
 mod keysym;
+#[doc(hidden)]
+pub mod record;
 #[doc(hidden)]
 pub mod rfb;
 #[doc(hidden)]

@@ -358,7 +358,10 @@ async fn live_vnc_tls_required_refuses_a_plain_server() {
     )
     .await;
     assert!(
-        session.summary().backend.contains("VNC Authentication)"),
+        session
+            .summary()
+            .backend
+            .contains("VNC Authentication, no session encryption)"),
         "{}",
         session.summary().backend
     );
@@ -461,7 +464,9 @@ async fn live_vnc_tight_is_what_the_server_sends_and_what_a_frame_costs() {
 /// login the way the `security` option does: `ard` is Apple's Diffie-Hellman scheme (30),
 /// `rsa` the RSA envelope (33) that Screen Sharing.app itself uses, `srp` SRP alone (36).
 /// Without the variable `security=auto` decides, which is the RSA envelope on a Mac that
-/// offers it:
+/// offers it. The RSA and SRP logins leave a key, so the session then runs in Apple's
+/// encrypted record layer; the session description says whether it does, and the test
+/// checks that against the login:
 ///
 /// ```sh
 /// ARC_TEST_ARD=127.0.0.1:5900 ARC_TEST_ARD_USER=<macOS account> ARC_TEST_ARD_PASSWORD=<password> \
@@ -512,9 +517,13 @@ async fn macos_session() -> Option<(Arc<SessionManager>, Arc<SessionHandle>)> {
         summary.frame.as_ref().unwrap().width,
         summary.frame.as_ref().unwrap().height
     );
-    // The handshake must be the login that was asked for, not the VNC password's.
+    // The handshake must be the login that was asked for, not the VNC password's, and the
+    // session encrypted where the login leaves a key and in the clear where it does not.
+    const ENCRYPTED: &str = "session encryption: Apple record layer (AES-128-CBC)";
     let expected = match security {
-        SecurityPreference::Ard => "Apple Remote Desktop authentication",
+        SecurityPreference::Ard => {
+            "Apple Remote Desktop authentication, no session encryption (Diffie-Hellman login)"
+        }
         SecurityPreference::Rsa => "Apple RSA authentication",
         SecurityPreference::Srp => "Apple SRP authentication",
         _ => "Apple ",
@@ -524,6 +533,19 @@ async fn macos_session() -> Option<(Arc<SessionManager>, Arc<SessionHandle>)> {
         "expected {expected:?} in {}",
         summary.backend
     );
+    if security == SecurityPreference::Ard {
+        assert!(
+            !summary.backend.contains("record layer"),
+            "the Diffie-Hellman login leaves no key: {}",
+            summary.backend
+        );
+    } else {
+        assert!(
+            summary.backend.contains(ENCRYPTED),
+            "expected {ENCRYPTED:?} in {}",
+            summary.backend
+        );
+    }
     Some((sessions, session))
 }
 

@@ -75,6 +75,10 @@ pub(crate) const MSG_FRAMEBUFFER_UPDATE: u8 = 0;
 pub(crate) const MSG_SET_COLOUR_MAP_ENTRIES: u8 = 1;
 pub(crate) const MSG_BELL: u8 = 2;
 pub(crate) const MSG_SERVER_CUT_TEXT: u8 = 3;
+/// macOS Screen Sharing's status notices, a `u16` command behind six bytes.
+pub(crate) const MSG_APPLE_MISC_STATUS: u8 = 0x14;
+/// The rectangle that carries a macOS Screen Sharing session's new record keys.
+pub(crate) const ENC_APPLE_REKEY: i32 = 0x44f;
 
 pub(crate) const MSG_SET_PIXEL_FORMAT: u8 = 0;
 pub(crate) const MSG_SET_ENCODINGS: u8 = 2;
@@ -269,6 +273,11 @@ impl<R> Reader<R> {
     /// Bytes handed out so far, for traffic accounting.
     pub fn consumed(&self) -> u64 {
         self.consumed
+    }
+
+    /// The stream, and whatever was pushed back into the reader for whoever reads it next.
+    pub(crate) fn into_parts(self) -> (R, Vec<u8>) {
+        (self.inner, self.pushed_back)
     }
 
     /// Makes the next reads return `bytes` before continuing on the stream.

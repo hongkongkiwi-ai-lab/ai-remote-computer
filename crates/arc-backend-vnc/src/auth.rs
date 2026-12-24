@@ -302,9 +302,12 @@ where
         },
     )
     .await
+    .map(|(chosen, _)| chosen)
 }
 
 /// [`negotiate`] with the device's `rsa-pin` too, which only Apple's RSA login can check.
+/// Returns the security type agreed and, for Apple's RSA and SRP logins, the key the
+/// session's record layer wraps its rekey under (`record`).
 pub(crate) async fn negotiate_with<R, W>(
     reader: &mut Reader<R>,
     writer: &mut W,
@@ -312,7 +315,7 @@ pub(crate) async fn negotiate_with<R, W>(
     username: Option<&str>,
     password: Option<&arc_core::SecretString>,
     authentication: Authentication,
-) -> Result<SecurityType>
+) -> Result<(SecurityType, Option<[u8; 16]>)>
 where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
@@ -393,6 +396,7 @@ where
         writer.flush().await.map_err(Error::from_io)?;
     }
 
+    let mut wrap_key = None;
     match chosen {
         SecurityType::None => {}
         SecurityType::VncAuth => {
@@ -430,12 +434,13 @@ where
         }
         SecurityType::Rsa => {
             let (username, password) = account(username, password)?;
-            crate::apple::rsa_login(reader, writer, username, password, srp_offered, rsa_pin)
-                .await?;
+            wrap_key =
+                crate::apple::rsa_login(reader, writer, username, password, srp_offered, rsa_pin)
+                    .await?;
         }
         SecurityType::Srp => {
             let (username, password) = account(username, password)?;
-            crate::apple::srp_login(reader, writer, username, password).await?;
+            wrap_key = crate::apple::srp_login(reader, writer, username, password).await?;
         }
     }
 
@@ -446,7 +451,7 @@ where
             // SecurityResult; a value this large is a ServerInit width/height.
             if version == RfbVersion::V3_7 {
                 reader.unread(&status.to_be_bytes());
-                return Ok(chosen);
+                return Ok((chosen, wrap_key));
             }
             return Err(Error::Protocol(format!("invalid security result {status}")));
         }
@@ -461,7 +466,7 @@ where
             }));
         }
     }
-    Ok(chosen)
+    Ok((chosen, wrap_key))
 }
 
 /// The user name and password of Apple's RSA and SRP logins, which are account logins.

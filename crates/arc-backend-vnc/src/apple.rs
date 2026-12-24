@@ -9,6 +9,10 @@
 //! a key of its own, wrapped in the envelope, otherwise. SRP proves the server as well: the Mac
 //! answers with a proof that needs the account's verifier. The plain form proves nothing, so
 //! `rsa-pin` is the way to know the key is the Mac's.
+//!
+//! Both logins also leave a key for the session's record layer (`record`), which the Mac's
+//! rekey to it is wrapped under: with SRP the first 16 bytes of SHA-256 of the session key,
+//! with the plain form the AES key of ours that wrapped the credentials.
 
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use arc_core::SecretString;
@@ -52,13 +56,14 @@ pub(crate) fn parse_pin(value: &str) -> Result<[u8; 32]> {
     tls::parse_digest(value, "rsa-pin")
 }
 
-/// Logs in with security type 36, SRP in the clear.
+/// Logs in with security type 36, SRP in the clear. Returns the record layer's wrap key once
+/// the Mac's proof checked out.
 pub(crate) async fn srp_login<R, W>(
     reader: &mut Reader<R>,
     writer: &mut W,
     username: &str,
     password: &SecretString,
-) -> Result<()>
+) -> Result<Option<[u8; 16]>>
 where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
@@ -76,6 +81,7 @@ where
 ///
 /// Both logins write the security type in the same write as their first message, as Screen
 /// Sharing.app does: `screensharingd` misreads a first message that arrives on its own.
+/// Returns the record layer's wrap key once the Mac accepted the login.
 pub(crate) async fn rsa_login<R, W>(
     reader: &mut Reader<R>,
     writer: &mut W,
@@ -83,7 +89,7 @@ pub(crate) async fn rsa_login<R, W>(
     password: &SecretString,
     srp_offered: bool,
     pin: Option<[u8; 32]>,
-) -> Result<()>
+) -> Result<Option<[u8; 16]>>
 where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
@@ -137,7 +143,6 @@ where
         *chunk = buffer.0;
     }
     let ciphertext = key.encrypt(&wrap_key)?;
-    wrap_key.zeroize();
     let mut body = block;
     body.extend_from_slice(
         &u16::try_from(ciphertext.len())
@@ -152,7 +157,7 @@ where
             "the server did not accept the RSA envelope (answered {status})"
         )));
     }
-    Ok(())
+    Ok(Some(wrap_key))
 }
 
 /// The Mac's RSA public key, as it presented it.
@@ -208,19 +213,20 @@ enum Carrier {
 }
 
 /// SRP from the challenge on; the caller has sent the first message its own way. Ends before
-/// the SecurityResult, which the caller reads, also when the server refused the proof.
+/// the SecurityResult, which the caller reads, also when the server refused the proof (then
+/// no key comes back).
 async fn srp_exchange<R, W>(
     reader: &mut Reader<R>,
     writer: &mut W,
     carrier: Carrier,
     password: &SecretString,
-) -> Result<()>
+) -> Result<Option<[u8; 16]>>
 where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
 {
     let Some(fields) = read_fields(reader, carrier).await? else {
-        return Ok(());
+        return Ok(None);
     };
     let challenge = parse_challenge(&fields)?;
     // PBKDF2 and the group arithmetic take a moment; keep them off the runtime's thread.
@@ -247,7 +253,7 @@ where
     };
     send(writer, &message).await?;
     let Some(proof) = read_fields(reader, carrier).await? else {
-        return Ok(());
+        return Ok(None);
     };
     let proof = Fields(&proof).opaque()?;
     if !same(proof, &response.expected_proof) {
@@ -255,7 +261,7 @@ where
             "the server's SRP proof does not match: it does not hold the account's verifier, so it is not the Mac, or something sits in between".into(),
         ));
     }
-    Ok(())
+    Ok(Some(response.wrap_key))
 }
 
 /// A cursor over one of Apple's length-prefixed field lists: a big number has a `u16` length,
@@ -310,11 +316,12 @@ struct Challenge {
     options: Vec<u8>,
 }
 
-/// Our answer to the challenge: SRP's third message as bare fields, and the proof the server
-/// must answer with.
+/// Our answer to the challenge: SRP's third message as bare fields, the proof the server
+/// must answer with, and the key its record-layer rekey will be wrapped under.
 struct Response {
     fields: Vec<u8>,
     expected_proof: Vec<u8>,
+    wrap_key: [u8; 16],
 }
 
 fn parse_challenge(fields: &[u8]) -> Result<Challenge> {
@@ -408,8 +415,8 @@ fn respond(challenge: &Challenge, password: &SecretString) -> Result<Response> {
 
     // S = (B - k * g^x) ^ (a + u * x) mod N
     let base = (&challenge.server_public + n - (k * challenge.generator.modpow(&x, n)) % n) % n;
-    let shared = pad(base.modpow(&(private + u * x), n));
-    let key = hash(&[&shared]);
+    let mut shared = pad(base.modpow(&(private + u * x), n));
+    let mut key = hash(&[&shared]);
     let mixed = hash(&[&challenge.modulus_bytes])
         .into_iter()
         .zip(hash(&[&pad(challenge.generator.clone())]))
@@ -424,6 +431,11 @@ fn respond(challenge: &Challenge, password: &SecretString) -> Result<Response> {
         &key,
     ]);
     let expected_proof = hash(&[&client_public, &proof, &key]);
+    let digest = Sha256::digest(&key);
+    let mut wrap_key = [0u8; 16];
+    wrap_key.copy_from_slice(&digest[..16]);
+    key.zeroize();
+    shared.zeroize();
 
     let mut fields = Vec::with_capacity(5 + 2 * width + PROOF_LEN + challenge.options.len() + 17);
     put_number(&mut fields, &client_public);
@@ -437,6 +449,7 @@ fn respond(challenge: &Challenge, password: &SecretString) -> Result<Response> {
     Ok(Response {
         fields,
         expected_proof,
+        wrap_key,
     })
 }
 

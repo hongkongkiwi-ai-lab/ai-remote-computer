@@ -220,6 +220,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "serde_json",
+ "sha1 0.11.0",
  "sha2",
  "tempfile",
  "tokio",
