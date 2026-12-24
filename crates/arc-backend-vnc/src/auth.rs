@@ -1,5 +1,6 @@
-//! Security handshake: None, VNC Authentication (DES) and Apple's "ARD"
-//! Diffie-Hellman user/password scheme (security type 30).
+//! Security handshake: None, VNC Authentication (DES) and Apple's logins for macOS Screen
+//! Sharing: the "ARD" Diffie-Hellman user/password scheme (security type 30), the RSA envelope
+//! (33) and SRP (36), which live in the `apple` module.
 
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use arc_core::error::{Error, Result};
@@ -16,6 +17,8 @@ pub enum SecurityType {
     None = 1,
     VncAuth = 2,
     Ard = 30,
+    Rsa = 33,
+    Srp = 36,
 }
 
 impl SecurityType {
@@ -24,6 +27,8 @@ impl SecurityType {
             1 => Some(SecurityType::None),
             2 => Some(SecurityType::VncAuth),
             30 => Some(SecurityType::Ard),
+            33 => Some(SecurityType::Rsa),
+            36 => Some(SecurityType::Srp),
             _ => None,
         }
     }
@@ -33,6 +38,8 @@ impl SecurityType {
             SecurityType::None => "no authentication",
             SecurityType::VncAuth => "VNC Authentication",
             SecurityType::Ard => "Apple Remote Desktop authentication",
+            SecurityType::Rsa => "Apple RSA authentication",
+            SecurityType::Srp => "Apple SRP authentication",
         }
     }
 }
@@ -40,12 +47,18 @@ impl SecurityType {
 /// Which security type to pick from the server's list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SecurityPreference {
-    /// Apple ARD when a username is configured, otherwise VNC Authentication; `none` as a last resort.
+    /// Apple's RSA login when a user name is configured (with SRP inside when the server
+    /// offers it), then Apple's SRP login, ARD, VNC Authentication; `none` as a last resort.
+    /// Without a user name: VNC Authentication, ARD, `none`.
     #[default]
     Auto,
     None,
     VncAuth,
     Ard,
+    /// Apple's RSA envelope (security type 33).
+    Rsa,
+    /// Apple's SRP login (security type 36).
+    Srp,
 }
 
 impl SecurityPreference {
@@ -55,32 +68,42 @@ impl SecurityPreference {
             "none" => Ok(SecurityPreference::None),
             "vnc" | "vncauth" | "vnc-auth" | "password" => Ok(SecurityPreference::VncAuth),
             "ard" | "dh" | "mac" | "username" => Ok(SecurityPreference::Ard),
+            "rsa" => Ok(SecurityPreference::Rsa),
+            "srp" => Ok(SecurityPreference::Srp),
             other => Err(Error::InvalidArgument(format!(
-                "unknown vnc security {other:?} (auto, none, vnc or ard)"
+                "unknown vnc security {other:?} (auto, none, vnc, ard, rsa or srp)"
             ))),
         }
     }
 
     fn order(self, has_user_credentials: bool) -> &'static [SecurityType] {
         match (self, has_user_credentials) {
-            (SecurityPreference::Auto, true) => {
-                &[SecurityType::Ard, SecurityType::VncAuth, SecurityType::None]
-            }
+            (SecurityPreference::Auto, true) => &[
+                SecurityType::Rsa,
+                SecurityType::Srp,
+                SecurityType::Ard,
+                SecurityType::VncAuth,
+                SecurityType::None,
+            ],
             (SecurityPreference::Auto, false) => {
                 &[SecurityType::VncAuth, SecurityType::Ard, SecurityType::None]
             }
             (SecurityPreference::None, _) => &[SecurityType::None],
             (SecurityPreference::VncAuth, _) => &[SecurityType::VncAuth],
             (SecurityPreference::Ard, _) => &[SecurityType::Ard],
+            (SecurityPreference::Rsa, _) => &[SecurityType::Rsa],
+            (SecurityPreference::Srp, _) => &[SecurityType::Srp],
         }
     }
 
-    fn describe(self) -> &'static str {
+    pub(crate) fn describe(self) -> &'static str {
         match self {
             SecurityPreference::Auto => "auto",
             SecurityPreference::None => "none",
             SecurityPreference::VncAuth => "vnc",
             SecurityPreference::Ard => "ard",
+            SecurityPreference::Rsa => "rsa",
+            SecurityPreference::Srp => "srp",
         }
     }
 }
@@ -130,7 +153,7 @@ impl RfbVersion {
     }
 }
 
-fn random(bytes: &mut [u8]) -> Result<()> {
+pub(crate) fn random(bytes: &mut [u8]) -> Result<()> {
     getrandom::fill(bytes).map_err(|e| Error::Backend(format!("random source unavailable: {e}")))
 }
 
@@ -169,7 +192,7 @@ pub(crate) struct ArdCredentials {
 }
 
 /// Left-pads a big-endian integer to `len` bytes.
-fn padded(bytes: Vec<u8>, len: usize) -> Vec<u8> {
+pub(crate) fn padded(bytes: Vec<u8>, len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len.saturating_sub(bytes.len())];
     out.extend_from_slice(&bytes);
     out
@@ -236,7 +259,7 @@ pub(crate) fn ard_credentials(
 }
 
 /// Copies at most 63 bytes of `value`, cut at a character boundary, and NUL-terminates.
-fn put_field(dst: &mut [u8], value: &str) {
+pub(crate) fn put_field(dst: &mut [u8], value: &str) {
     let bytes = value.as_bytes();
     let mut end = bytes.len().min(63);
     while !value.is_char_boundary(end) {
@@ -244,6 +267,14 @@ fn put_field(dst: &mut [u8], value: &str) {
     }
     dst[..end].copy_from_slice(&bytes[..end]);
     dst[end] = 0;
+}
+
+/// How a device wants to authenticate: the `security` option and the `rsa-pin` digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Authentication {
+    pub(crate) preference: SecurityPreference,
+    /// Only Apple's RSA login can check it, so nothing else is accepted while it is set.
+    pub(crate) rsa_pin: Option<[u8; 32]>,
 }
 
 /// Runs the security handshake. Returns the security type that was agreed.
@@ -259,17 +290,49 @@ where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
 {
-    let chosen = match version {
+    negotiate_with(
+        reader,
+        writer,
+        version,
+        username,
+        password,
+        Authentication {
+            preference,
+            rsa_pin: None,
+        },
+    )
+    .await
+}
+
+/// [`negotiate`] with the device's `rsa-pin` too, which only Apple's RSA login can check.
+pub(crate) async fn negotiate_with<R, W>(
+    reader: &mut Reader<R>,
+    writer: &mut W,
+    version: RfbVersion,
+    username: Option<&str>,
+    password: Option<&arc_core::SecretString>,
+    authentication: Authentication,
+) -> Result<SecurityType>
+where
+    R: AsyncReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    let Authentication {
+        preference,
+        rsa_pin,
+    } = authentication;
+    let (chosen, srp_offered) = match version {
         RfbVersion::V3_3 => {
             let raw = reader.u32().await?;
-            u8::try_from(raw)
+            let chosen = u8::try_from(raw)
                 .ok()
                 .and_then(SecurityType::from_u8)
                 .ok_or_else(|| {
                     Error::AuthFailed(format!(
                         "server requires security type {raw}, which is not supported"
                     ))
-                })?
+                })?;
+            (chosen, false)
         }
         RfbVersion::V3_7 | RfbVersion::V3_8 => {
             let count = reader.u8().await?;
@@ -299,20 +362,36 @@ where
                         preference.describe()
                     ))
                 })?;
-            if chosen != SecurityType::None && password.is_none() {
-                return Err(Error::InvalidArgument(format!(
-                    "the server requires {} but the device has no password",
-                    chosen.name()
-                )));
-            }
-            writer
-                .write_all(&[chosen as u8])
-                .await
-                .map_err(Error::from_io)?;
-            writer.flush().await.map_err(Error::from_io)?;
-            chosen
+            (chosen, offered.contains(&SecurityType::Srp))
         }
     };
+    if rsa_pin.is_some() && chosen != SecurityType::Rsa {
+        return Err(Error::InvalidArgument(format!(
+            "rsa-pin is set, which only Apple's RSA login (security type 33) can check; this connection would use {}",
+            chosen.name()
+        )));
+    }
+    if chosen != SecurityType::None && password.is_none() {
+        return Err(Error::InvalidArgument(format!(
+            "the server requires {} but the device has no password",
+            chosen.name()
+        )));
+    }
+    if matches!(chosen, SecurityType::Rsa | SecurityType::Srp) && username.is_none() {
+        return Err(Error::InvalidArgument(format!(
+            "the server requires {} but the device has no user name",
+            chosen.name()
+        )));
+    }
+    // Apple's RSA and SRP logins send the type byte in one write with their first message
+    // (`apple`): `screensharingd` misreads a first message that arrives on its own.
+    if !matches!(chosen, SecurityType::Rsa | SecurityType::Srp) {
+        writer
+            .write_all(&[chosen as u8])
+            .await
+            .map_err(Error::from_io)?;
+        writer.flush().await.map_err(Error::from_io)?;
+    }
 
     match chosen {
         SecurityType::None => {}
@@ -349,6 +428,15 @@ where
                 .map_err(Error::from_io)?;
             writer.flush().await.map_err(Error::from_io)?;
         }
+        SecurityType::Rsa => {
+            let (username, password) = account(username, password)?;
+            crate::apple::rsa_login(reader, writer, username, password, srp_offered, rsa_pin)
+                .await?;
+        }
+        SecurityType::Srp => {
+            let (username, password) = account(username, password)?;
+            crate::apple::srp_login(reader, writer, username, password).await?;
+        }
     }
 
     if version == RfbVersion::V3_8 || chosen != SecurityType::None {
@@ -374,6 +462,19 @@ where
         }
     }
     Ok(chosen)
+}
+
+/// The user name and password of Apple's RSA and SRP logins, which are account logins.
+fn account<'a>(
+    username: Option<&'a str>,
+    password: Option<&'a arc_core::SecretString>,
+) -> Result<(&'a str, &'a arc_core::SecretString)> {
+    match (username, password) {
+        (Some(username), Some(password)) => Ok((username, password)),
+        _ => Err(Error::InvalidArgument(
+            "Apple's RSA and SRP logins need a user name and a password".into(),
+        )),
+    }
 }
 
 pub(crate) async fn read_reason<R: AsyncReadExt + Unpin>(
@@ -448,6 +549,42 @@ mod tests {
         );
         assert!(RfbVersion::parse(b"RFB 004.001\n").is_err());
         assert!(RfbVersion::parse(b"SSH-2.0-10\r\n").is_err());
+    }
+
+    #[test]
+    fn security_option_names_apples_later_logins_too() {
+        assert_eq!(
+            SecurityPreference::parse("rsa").unwrap(),
+            SecurityPreference::Rsa
+        );
+        assert_eq!(
+            SecurityPreference::parse("SRP").unwrap(),
+            SecurityPreference::Srp
+        );
+        assert_eq!(
+            SecurityPreference::parse("ard").unwrap(),
+            SecurityPreference::Ard
+        );
+        let error = SecurityPreference::parse("tls").unwrap_err().to_string();
+        assert!(
+            error.contains("(auto, none, vnc, ard, rsa or srp)"),
+            "{error}"
+        );
+        // With an account, Screen Sharing's order: the RSA envelope, SRP, Diffie-Hellman.
+        assert_eq!(
+            SecurityPreference::Auto.order(true),
+            [
+                SecurityType::Rsa,
+                SecurityType::Srp,
+                SecurityType::Ard,
+                SecurityType::VncAuth,
+                SecurityType::None
+            ]
+        );
+        assert_eq!(
+            SecurityPreference::Auto.order(false),
+            [SecurityType::VncAuth, SecurityType::Ard, SecurityType::None]
+        );
     }
 
     #[test]

@@ -2,7 +2,10 @@
 //!
 //! The mock speaks RFB 3.8 on a loopback socket, logs every client message and
 //! lets a test queue rectangles in any encoding. Like a real server it only
-//! answers an incremental request once something changed.
+//! answers an incremental request once something changed. Its side of Apple's
+//! logins for macOS Screen Sharing (security types 30, 33 and 36) follows the
+//! descriptions of `screensharingd` that the Marionette project and the
+//! open-screen-sharing client checked against real Macs.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::err_expect)]
 
@@ -23,6 +26,11 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use md5::{Digest, Md5};
 use num_bigint::BigUint;
+use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPublicKey};
+use rsa::pkcs8::EncodePublicKey;
+use rsa::traits::PublicKeyParts;
+use rsa::{Pkcs1v15Encrypt, PrivateKey};
+use sha2::Sha512;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -66,6 +74,18 @@ enum Logged {
     /// The client started the TLS handshake right after choosing anonymous TLS: whether
     /// the first bytes were a TLS handshake record.
     AnonTls(bool),
+    /// One of Apple's account logins, which the mock served.
+    AppleLogin(AppleLogin),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppleLogin {
+    /// Security type 33 with SRP inside the RSA envelope.
+    RsaSrp,
+    /// Security type 33 with the credential block under a key wrapped in the envelope.
+    RsaPassword,
+    /// Security type 36, SRP in the clear.
+    Srp,
 }
 
 #[derive(Debug, Clone)]
@@ -98,8 +118,12 @@ struct ServerConfig {
     security: Vec<u8>,
     password: Option<Vec<u8>>,
     reject_reason: Option<String>,
-    /// `(username, password)` accepted by ARD authentication.
+    /// `(username, password)` of the macOS account the Apple logins (30, 33 and 36) accept.
     ard: Option<(String, String)>,
+    /// Serve the mock's RSA key as a SubjectPublicKeyInfo rather than PKCS#1.
+    spki_key: bool,
+    /// Answer a correct SRP proof with a wrong one, as something posing as the Mac would.
+    forges_proof: bool,
     extended_clipboard: bool,
     /// VeNCrypt sub-types offered when the client selects security type 19.
     vencrypt: Vec<u32>,
@@ -267,6 +291,348 @@ fn prime() -> Vec<u8> {
         .collect()
 }
 
+/// A throwaway 2048-bit RSA key in PKCS#1 DER, generated for these tests only.
+const TEST_RSA_KEY: &str = concat!(
+    "308204a202010002820101009acbb33b457351acfec59b7fb6904a03a3cfe6f7eeec9cab086ece5b7211b89e765aafc0",
+    "7d0a8ca2b43de164381a73b203e31f315f75f94901921dbf9001da32853a7389e6d4ec538d05c852e599395bfd917e33",
+    "a01a5e9bfdd3c55f36df8af22273b3ff1d8a4ff0e55a47118bcaf7a348cd525530a472c32cb3050f8c78cdff2879e529",
+    "d4842b85265e32ecc47e28d24f33652f367609cc57fb5de749d0bad0aac2babe831ec526d58fc630957870859480738e",
+    "ff25c01a847aca605ac6b2153527a8078579af89cc70c329c9e83c9427abf4ac1f0b8ffe89c40a9a1c83ca46e6e75843",
+    "a3b746fe9f6be9d565252c8b302230f34aa274d22580c22a569e2a49020301000102820100070c4f54db8caca35bd653",
+    "863521ccbcedb081abb84d3db4ebe55faffa39a45652bd3e535d5e259922ebce5f69ce8a86087746ec5094668d546cfa",
+    "bdc628cf6e8d7263e05b8a4658678b63dba2689f9bf8a7af3f5a82d8dbf16abb09e2cdbadddb83b9265c89f7a9d8478c",
+    "04d8809d55e9f2af5501a9fb2fb7d14ee1ae5bb1c56249a2b1c7b479563ef07c5c7b6480da723f3687787bbbf6d865ff",
+    "277f10bf0c8a789a1a59305fc4298ea3c3455dafb0d76a26fa6820cf8ec7225e641c835b0d27190a80e9aa5547b815c0",
+    "81e5b0a0d0fe1be2408aca9a9dd3771fa2b4ba7ae8fe2179bfe80ed34a1cda36a3551960a70505791fe3c3103504f4d2",
+    "8c334e112102818100c65bb67a7e73173f73be17cefd65fe4982e04108d686acff11361b23f6fdee585436c8f5a517bb",
+    "9ea8bbb68cf267fab747b476dcf4318fec02fb1eb6134f099611718f038151d6f150db53a9a7b67f73a7bd7d45052ce0",
+    "7f48db4fea8254da22280fb11a50704bb14af9505a856a17f9e8f458a456306cadcb7de75bf3e5684702818100c7c747",
+    "1982d3e81d2e45e9f5fdea811a08944694459462c1ebc28dc9a7388971582a17f7414fb4b97a24975e3899fa64aeaf4c",
+    "9ac8ca59658634630b7d0bf134253d2ab14ca0bae8529efe4961ce59787119ac8e79af8d24d2ac1101964e8a44e9de86",
+    "c9159ddba68a4bdda30bf01ed40d24653b518857100151237817b7b0ef0281800df897b9b8fe523cdde21dbb2e8de883",
+    "34fca69800c42b9b2b932c0634775e3a4a7431635be578098cc8ebeab1883158876c6692d980442ad36aec96d67552af",
+    "873b005fb6d414d79a62585a32bddfec3d7c533e7146dfe917309b486135a8c78f1acbd696a3d231029edcd203639d9c",
+    "b493c14a91e78740167d1fb6924f2e3102818006ec39e3816c146c067177c505727ddcc8155348ca0c754ba0fed1e8fd",
+    "f97091d3eb497f50ed1127283b625f6a78b37b8fae156a7bb0bf5e4c433e776472e87dd518848536518f88836c6d055f",
+    "f545966ddce4e4df049d507c5868127501edbaab9c0171b06512fa776a5f98c9ce1d535dcd3810d1277754dfa6cf22d7",
+    "378f530281800134b30fc241be3557cfb6243bcdc632fc386df60a3f3c03ad80706d08e01936c8173dcfd68d88b7532c",
+    "6c8c20e646f068097a411145f69efbb8f73d04e8f27a0ed598587174687b7b1d8c4d1a3be94173336eb4f11345a1643f",
+    "d1d8e647405cebad77e77ada607b2af9a3e756dd380adb1ea3bab98e6bb73e27950d2e32508c"
+);
+
+fn from_hex(text: &str) -> Vec<u8> {
+    (0..text.len() / 2)
+        .map(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap())
+        .collect()
+}
+
+fn test_key() -> PrivateKey {
+    PrivateKey::from_pkcs1_der(&from_hex(TEST_RSA_KEY)).unwrap()
+}
+
+/// The SHA-256 of the DER the mock serves, which is what `rsa-pin` holds.
+fn test_key_pin() -> String {
+    let der = test_key().to_public_key().to_pkcs1_der().unwrap();
+    format!(
+        "sha256:{}",
+        crate::tls::hex(&sha2::Sha256::digest(der.as_bytes()))
+    )
+}
+
+fn credential(field: &[u8]) -> String {
+    let end = field.iter().position(|&byte| byte == 0).unwrap_or(64);
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+fn aes_ecb_decrypt(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let cipher = aes::Aes128::new(&Array::from(<[u8; 16]>::try_from(key).unwrap()));
+    let mut plain = data.to_vec();
+    for block in plain.as_chunks_mut::<16>().0 {
+        let mut buffer = Array::from(*block);
+        cipher.decrypt_block(&mut buffer);
+        *block = buffer.0;
+    }
+    plain
+}
+
+/// A cursor over one of Apple's length-prefixed field lists.
+struct Fields<'a>(&'a [u8]);
+
+impl<'a> Fields<'a> {
+    fn take(&mut self, len: usize) -> &'a [u8] {
+        let (head, rest) = self.0.split_at(len);
+        self.0 = rest;
+        head
+    }
+
+    fn uint(&mut self, len: usize) -> u64 {
+        self.take(len)
+            .iter()
+            .fold(0u64, |value, &byte| value << 8 | u64::from(byte))
+    }
+
+    /// What a `u32`-prefixed field list holds, and what follows it.
+    fn split(&self, prefix: usize) -> (&'a [u8], &'a [u8]) {
+        let mut cursor = Fields(self.0);
+        let len = cursor.uint(prefix) as usize;
+        (cursor.take(len), cursor.0)
+    }
+
+    fn number(&mut self) -> &'a [u8] {
+        self.sized(2)
+    }
+
+    fn text(&mut self) -> &'a [u8] {
+        self.sized(2)
+    }
+
+    fn opaque(&mut self) -> &'a [u8] {
+        self.sized(1)
+    }
+
+    fn sized(&mut self, prefix: usize) -> &'a [u8] {
+        let len = self.uint(prefix) as usize;
+        self.take(len)
+    }
+}
+
+fn push_number(out: &mut Vec<u8>, number: &[u8]) {
+    out.extend_from_slice(&(number.len() as u16).to_be_bytes());
+    out.extend_from_slice(number);
+}
+
+fn push_text(out: &mut Vec<u8>, text: &[u8]) {
+    push_number(out, text);
+}
+
+/// A field list with its own `u32` length, as the RSA envelope carries.
+fn sized(fields: &[u8]) -> Vec<u8> {
+    let mut out = (fields.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(fields);
+    out
+}
+
+fn framed(fields: &[u8]) -> Vec<u8> {
+    let mut out = (4 + fields.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(&sized(fields));
+    out
+}
+
+/// The Mac's reply inside the RSA envelope: the kind, a `u16` counting the buffer's own length
+/// and its fields, then the buffer.
+fn carried_reply(fields: &[u8]) -> Vec<u8> {
+    let mut reply = vec![0, 0, 0, 2];
+    reply.extend_from_slice(&(4 + fields.len() as u16).to_be_bytes());
+    reply.extend_from_slice(&sized(fields));
+    sized(&reply)
+}
+
+async fn read_sized<S: AsyncReadExt + Unpin>(stream: &mut S) -> Vec<u8> {
+    let size = stream.read_u32().await.unwrap() as usize;
+    let mut body = vec![0u8; size];
+    stream.read_exact(&mut body).await.unwrap();
+    body
+}
+
+/// One of the client's RSA envelopes: its kind and body.
+async fn read_envelope<S: AsyncReadExt + Unpin>(stream: &mut S) -> (u16, Vec<u8>) {
+    let envelope = read_sized(stream).await;
+    assert_eq!(&envelope[..6], [1, 0, b'R', b'S', b'A', b'1']);
+    let kind = u16::from_be_bytes([envelope[6], envelope[7]]);
+    (kind, envelope[8..].to_vec())
+}
+/// RFC 5054's 4096-bit group with generator 5, which a Mac sends.
+const SRP_PRIME_HEX: &str = concat!(
+    "FFFFFFFFFFFFFFFFC90FDAA22168C234",
+    "C4C6628B80DC1CD129024E088A67CC74",
+    "020BBEA63B139B22514A08798E3404DD",
+    "EF9519B3CD3A431B302B0A6DF25F1437",
+    "4FE1356D6D51C245E485B576625E7EC6",
+    "F44C42E9A637ED6B0BFF5CB6F406B7ED",
+    "EE386BFB5A899FA5AE9F24117C4B1FE6",
+    "49286651ECE45B3DC2007CB8A163BF05",
+    "98DA48361C55D39A69163FA8FD24CF5F",
+    "83655D23DCA3AD961C62F356208552BB",
+    "9ED529077096966D670C354E4ABC9804",
+    "F1746C08CA18217C32905E462E36CE3B",
+    "E39E772C180E86039B2783A2EC07A28F",
+    "B5C55DF06F4C52C9DE2BCBF695581718",
+    "3995497CEA956AE515D2261898FA0510",
+    "15728E5A8AAAC42DAD33170D04507A33",
+    "A85521ABDF1CBA64ECFB850458DBEF0A",
+    "8AEA71575D060C7DB3970F85A6E1E4C7",
+    "ABF5AE8CDB0933D71E8C94E04A25619D",
+    "CEE3D2261AD2EE6BF12FFA06D98A0864",
+    "D87602733EC86A64521F2B18177B200C",
+    "BBE117577A615D6C770988C0BAD946E2",
+    "08E24FA074E5AB3143DB5BFCE0FD108E",
+    "4B82D120A92108011A723C12A787E6D7",
+    "88719A10BDBA5B2699C327186AF4E23C",
+    "1A946834B6150BDA2583E9CA2AD44CE8",
+    "DBBBC2DB04DE8EF92E8EFC141FBECAA6",
+    "287C59474E6BC05D99B2964FA090C3A2",
+    "233BA186515BE7ED1F612970CEE2D7AF",
+    "B81BDD762170481CD0069127D5B05AA9",
+    "93B4EA988D8FDDC186FFB7DC90A6C08F",
+    "4DF435C934063199FFFFFFFFFFFFFFFF"
+);
+
+fn sha512(parts: &[&[u8]]) -> Vec<u8> {
+    let mut digest = Sha512::new();
+    for part in parts {
+        digest.update(part);
+    }
+    digest.finalize().to_vec()
+}
+
+/// The options a Mac insists on, which the client echoes with its proof.
+const SRP_OPTIONS: &[u8] =
+    b"mda=SHA-512,replay_detection,conf+int=ChaCha20-Poly1305,kdf=SALTED-SHA512-PBKDF2";
+/// A Mac asks for six figures of PBKDF2 rounds; fewer keep the tests quick.
+const SRP_ROUNDS: u32 = 4096;
+
+/// The server side of Apple's SRP: the holder of the account's verifier.
+struct SrpServer {
+    verifier: BigUint,
+    /// The mock's private exponent and the public value it sends.
+    secret: BigUint,
+    public: BigUint,
+    salt: Vec<u8>,
+    /// Answer a correct proof with a wrong one.
+    forged: bool,
+}
+
+impl SrpServer {
+    fn new(password: &[u8], forged: bool) -> Self {
+        let modulus = BigUint::from_bytes_be(&from_hex(SRP_PRIME_HEX));
+        let generator = BigUint::from(5u32);
+        let generator_bytes = padded(vec![5], 512);
+        let mut salt = vec![0u8; 16];
+        getrandom::fill(&mut salt).unwrap();
+        let mut stretched = vec![0u8; 128];
+        pbkdf2::pbkdf2_hmac::<Sha512>(password, &salt, SRP_ROUNDS, &mut stretched);
+        let x = BigUint::from_bytes_be(&sha512(&[&salt, &sha512(&[b":", &stretched])]));
+        let verifier = generator.modpow(&x, &modulus);
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).unwrap();
+        bytes[0] |= 1;
+        let secret = BigUint::from_bytes_be(&bytes);
+        let k = BigUint::from_bytes_be(&sha512(&[&from_hex(SRP_PRIME_HEX), &generator_bytes]));
+        let public = (k * &verifier + generator.modpow(&secret, &modulus)) % &modulus;
+        Self {
+            verifier,
+            secret,
+            public,
+            salt,
+            forged,
+        }
+    }
+
+    /// SRP's second message as fields.
+    fn challenge(&self) -> Vec<u8> {
+        let mut fields = vec![0];
+        push_number(&mut fields, &from_hex(SRP_PRIME_HEX));
+        push_number(&mut fields, &[5]);
+        fields.push(self.salt.len() as u8);
+        fields.extend_from_slice(&self.salt);
+        push_number(&mut fields, &padded(self.public.to_bytes_be(), 512));
+        fields.extend_from_slice(&u64::from(SRP_ROUNDS).to_be_bytes());
+        push_text(&mut fields, SRP_OPTIONS);
+        fields
+    }
+
+    /// Checks the client's proof and makes the server's; `None` when the proof is wrong.
+    fn settle(&self, client_public: &[u8], proof: &[u8]) -> Option<Vec<u8>> {
+        let modulus = BigUint::from_bytes_be(&from_hex(SRP_PRIME_HEX));
+        let server_public = padded(self.public.to_bytes_be(), 512);
+        let u = BigUint::from_bytes_be(&sha512(&[client_public, &server_public]));
+        let premaster =
+            BigUint::from_bytes_be(client_public) * self.verifier.modpow(&u, &modulus) % &modulus;
+        let shared = padded(premaster.modpow(&self.secret, &modulus).to_bytes_be(), 512);
+        let key = sha512(&[&shared]);
+        let mixed = sha512(&[&from_hex(SRP_PRIME_HEX)])
+            .into_iter()
+            .zip(sha512(&[&padded(vec![5], 512)]))
+            .map(|(left, right)| left ^ right)
+            .collect::<Vec<u8>>();
+        let expected = sha512(&[
+            &mixed,
+            &sha512(&[]),
+            &self.salt,
+            client_public,
+            &server_public,
+            &key,
+        ]);
+        if proof != expected.as_slice() {
+            return None;
+        }
+        let mut server_proof = sha512(&[client_public, proof, &key]);
+        if self.forged {
+            server_proof[0] ^= 0xff;
+        }
+        Some(server_proof)
+    }
+}
+
+/// SRP from the client's first message on. `carried` is the RSA envelope's framing (security
+/// type 33) instead of the bare one (36). Returns whether the proof was accepted; the caller
+/// sends the result word.
+async fn serve_srp<S>(
+    stream: &mut S,
+    carried: bool,
+    identity: &[u8],
+    account: &(String, String),
+    forged: bool,
+) -> bool
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let mut cursor = Fields(identity);
+    let _authentication_id = cursor.text();
+    let name = cursor.text();
+    let srp = SrpServer::new(account.1.as_bytes(), forged);
+    let challenge = srp.challenge();
+    let message = if carried {
+        carried_reply(&challenge)
+    } else {
+        framed(&challenge)
+    };
+    stream.write_all(&message).await.unwrap();
+    let fields: Vec<u8> = if carried {
+        // The client's envelope: a `u16` counting the buffer's own `u32` and its fields.
+        let (kind, body) = read_envelope(stream).await;
+        assert_eq!(kind, 2);
+        let n = usize::from(u16::from_be_bytes([body[0], body[1]]));
+        body[6..2 + n].to_vec()
+    } else {
+        read_sized(stream).await[4..].to_vec()
+    };
+    let mut cursor = Fields(&fields);
+    let client_public = cursor.number().to_vec();
+    let proof = cursor.opaque().to_vec();
+    let accepted = name == account.0.as_bytes()
+        && cursor.text() == SRP_OPTIONS
+        && srp.settle(&client_public, &proof).is_some();
+    if accepted {
+        let server_proof = srp.settle(&client_public, &proof).unwrap();
+        let mut reply = vec![64];
+        reply.extend_from_slice(&server_proof);
+        reply.push(16);
+        reply.extend_from_slice(&[7; 16]);
+        reply.extend_from_slice(&[0; 6]);
+        let message = if carried {
+            carried_reply(&reply)
+        } else {
+            framed(&reply)
+        };
+        stream.write_all(&message).await.unwrap();
+    } else if carried {
+        // A refused proof ends the exchange with an empty envelope.
+        stream.write_all(&sized(&[0; 6])).await.unwrap();
+    }
+    accepted
+}
+
 async fn serve(
     listener: TcpListener,
     config: ServerConfig,
@@ -334,6 +700,65 @@ async fn serve(
             };
             rejected |=
                 field(&credentials[0..64]) != username || field(&credentials[64..128]) != password;
+        }
+        33 => {
+            let Some(account) = config.ard.clone() else {
+                panic!("Apple's RSA login requested but no account is configured");
+            };
+            let key = test_key();
+            // The key request, then the key in the form the test asks for.
+            let (kind, body) = read_envelope(&mut stream).await;
+            assert_eq!((kind, body.as_slice()), (0, [0, 0].as_slice()));
+            let public = key.to_public_key();
+            let der = if config.spki_key {
+                public.to_public_key_der().unwrap()
+            } else {
+                public.to_pkcs1_der().unwrap()
+            };
+            let mut reply = vec![0, 1, 0, 0];
+            reply.extend_from_slice(&(der.as_bytes().len() as u16).to_be_bytes());
+            reply.extend_from_slice(der.as_bytes());
+            reply.push(0);
+            stream.write_all(&sized(&reply)).await.unwrap();
+
+            let (kind, body) = read_envelope(&mut stream).await;
+            match kind {
+                1 => {
+                    let wrapped = &body[130..];
+                    assert_eq!(body.len(), 130 + key.size());
+                    assert_eq!(&body[128..130], &(wrapped.len() as u16).to_le_bytes());
+                    let plain = aes_ecb_decrypt(
+                        &key.decrypt(Pkcs1v15Encrypt, wrapped).unwrap(),
+                        &body[..128],
+                    );
+                    rejected |= credential(&plain[0..64]) != account.0
+                        || credential(&plain[64..128]) != account.1;
+                    stream.write_all(&0u32.to_be_bytes()).await.unwrap();
+                    push(Logged::AppleLogin(AppleLogin::RsaPassword));
+                }
+                2 => {
+                    // SRP's first message, encrypted to the mock's key.
+                    let len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                    let identity = key.decrypt(Pkcs1v15Encrypt, &body[2..2 + len]).unwrap();
+                    let (identity, _) = Fields(&identity).split(4);
+                    rejected |=
+                        !serve_srp(&mut stream, true, identity, &account, config.forges_proof)
+                            .await;
+                    push(Logged::AppleLogin(AppleLogin::RsaSrp));
+                }
+                other => panic!("unexpected RSA envelope kind {other}"),
+            }
+        }
+        36 => {
+            let Some(account) = config.ard.clone() else {
+                panic!("Apple's SRP login requested but no account is configured");
+            };
+            // The type byte went out in one write with the first message.
+            let first = read_sized(&mut stream).await;
+            let (identity, _) = Fields(&first).split(4);
+            rejected |=
+                !serve_srp(&mut stream, false, identity, &account, config.forges_proof).await;
+            push(Logged::AppleLogin(AppleLogin::Srp));
         }
         _ => {}
     }
@@ -574,7 +999,11 @@ async fn connect(
     password: Option<&str>,
     username: Option<&str>,
 ) -> VncBackend {
-    let backend = VncBackend::new(&endpoint(server, password, username)).unwrap();
+    connect_endpoint(&endpoint(server, password, username)).await
+}
+
+async fn connect_endpoint(endpoint: &Endpoint) -> VncBackend {
+    let backend = VncBackend::new(endpoint).unwrap();
     backend.connect().await.expect("connect");
     backend
 }
@@ -1317,4 +1746,407 @@ async fn anonymous_tls_starts_the_handshake_right_after_the_type() {
     assert!(matches!(error, Error::ConnectionClosed(_)), "{error}");
     wait_until(|| !server.log().is_empty()).await;
     assert_eq!(server.log(), vec![Logged::AnonTls(true)]);
+}
+
+fn with(mut endpoint: Endpoint, key: &str, value: &str) -> Endpoint {
+    endpoint.options.insert(key.into(), value.into());
+    endpoint
+}
+
+/// A Mac with the given security types and an account `alice` / `s3cret` for its Apple logins.
+fn mac(security: Vec<u8>) -> ServerConfig {
+    ServerConfig {
+        security,
+        ard: Some(("alice".into(), "s3cret".into())),
+        ..ServerConfig::default()
+    }
+}
+
+/// Which Apple login the mock served.
+fn apple_login(server: &MockServer) -> Option<AppleLogin> {
+    server.log().into_iter().find_map(|entry| match entry {
+        Logged::AppleLogin(login) => Some(login),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn the_rsa_login_carries_srp_when_the_server_offers_it() {
+    // A Mac's own list; Screen Sharing.app takes 33 and runs SRP inside it.
+    let server = start(mac(vec![30, 33, 36, 35])).await;
+    let backend = connect(&server, Some("s3cret"), Some("alice")).await;
+    assert_eq!(pixel(&backend.frame().unwrap(), 3, 2), [48, 32, 128]);
+    assert!(
+        backend.describe().contains("Apple RSA authentication)"),
+        "{}",
+        backend.describe()
+    );
+    assert_eq!(apple_login(&server), Some(AppleLogin::RsaSrp));
+    // The session runs as after any other login.
+    backend
+        .input(&[InputEvent::Move { x: 2, y: 1 }])
+        .await
+        .unwrap();
+    wait_until(|| {
+        server
+            .log()
+            .iter()
+            .any(|entry| matches!(entry, Logged::Pointer { x: 2, y: 1, .. }))
+    })
+    .await;
+    backend.disconnect().await;
+}
+
+#[tokio::test]
+async fn the_rsa_login_wraps_the_credentials_when_the_server_offers_no_srp() {
+    let server = start(mac(vec![30, 33, 35])).await;
+    let backend = connect(&server, Some("s3cret"), Some("alice")).await;
+    assert_eq!(pixel(&backend.frame().unwrap(), 3, 2), [48, 32, 128]);
+    assert!(
+        backend.describe().contains("Apple RSA authentication)"),
+        "{}",
+        backend.describe()
+    );
+    assert_eq!(apple_login(&server), Some(AppleLogin::RsaPassword));
+    backend.disconnect().await;
+}
+
+#[tokio::test]
+async fn the_rsa_login_reads_the_key_as_a_subject_public_key_info_too() {
+    let server = start(ServerConfig {
+        spki_key: true,
+        ..mac(vec![33])
+    })
+    .await;
+    connect(&server, Some("s3cret"), Some("alice"))
+        .await
+        .disconnect()
+        .await;
+    assert_eq!(apple_login(&server), Some(AppleLogin::RsaPassword));
+}
+
+#[tokio::test]
+async fn the_srp_login_sends_its_first_message_with_the_type_byte() {
+    // The mock reads the type byte and message 1 together, as a Mac does.
+    let server = start(mac(vec![30, 36])).await;
+    let backend = connect(&server, Some("s3cret"), Some("alice")).await;
+    assert_eq!(pixel(&backend.frame().unwrap(), 3, 2), [48, 32, 128]);
+    assert!(
+        backend.describe().contains("Apple SRP authentication)"),
+        "{}",
+        backend.describe()
+    );
+    assert_eq!(apple_login(&server), Some(AppleLogin::Srp));
+    backend.disconnect().await;
+}
+
+#[tokio::test]
+async fn apple_logins_refuse_a_wrong_password() {
+    for (security, login) in [
+        (vec![30, 33, 36, 35], AppleLogin::RsaSrp),
+        (vec![30, 33, 35], AppleLogin::RsaPassword),
+        (vec![30, 36], AppleLogin::Srp),
+    ] {
+        let server = start(mac(security)).await;
+        let backend = VncBackend::new(&endpoint(&server, Some("nope"), Some("alice"))).unwrap();
+        let error = backend.connect().await.err().expect("rejected");
+        assert!(matches!(error, Error::AuthFailed(_)), "{error}");
+        assert_eq!(apple_login(&server), Some(login), "{login:?}");
+    }
+}
+
+#[tokio::test]
+async fn apple_logins_refuse_a_server_whose_proof_does_not_match() {
+    // Something posing as the Mac answers a correct proof with a wrong one.
+    for security in [vec![33, 36], vec![36]] {
+        let server = start(ServerConfig {
+            forges_proof: true,
+            ..mac(security.clone())
+        })
+        .await;
+        let error = connect_error(&endpoint(&server, Some("s3cret"), Some("alice"))).await;
+        let text = error.to_string();
+        assert!(
+            text.contains("the server's SRP proof does not match"),
+            "{security:?}: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rsa_pin_accepts_only_the_pinned_key() {
+    let pin = test_key_pin();
+    // Each mock takes one connection.
+    let device = |server: &MockServer, password: &str, pin: &str| {
+        with(
+            endpoint(server, Some(password), Some("alice")),
+            "rsa-pin",
+            pin,
+        )
+    };
+
+    // The right pin connects; SRP runs inside the envelope because 36 is offered.
+    let server = start(mac(vec![30, 33, 36, 2])).await;
+    connect_endpoint(&device(&server, "s3cret", &pin))
+        .await
+        .disconnect()
+        .await;
+    assert_eq!(apple_login(&server), Some(AppleLogin::RsaSrp));
+
+    // The same pin for the login's other form, where the key is all it has: SRP
+    // proves the server in the first form, nothing does in this one.
+    let plain = start(mac(vec![30, 33])).await;
+    connect_endpoint(&device(&plain, "s3cret", &pin))
+        .await
+        .disconnect()
+        .await;
+    assert_eq!(apple_login(&plain), Some(AppleLogin::RsaPassword));
+
+    // A pin that differs in one digit is refused and names the key the server presented.
+    let mut other = pin.clone();
+    other.replace_range(
+        7..8,
+        if pin.starts_with("sha256:0") {
+            "1"
+        } else {
+            "0"
+        },
+    );
+    let server = start(mac(vec![30, 33, 36, 2])).await;
+    let error = connect_error(&device(&server, "s3cret", &other)).await;
+    let text = error.to_string();
+    assert!(matches!(error, Error::AuthFailed(_)), "{text}");
+    assert!(
+        text.contains(&format!(
+            "the server's RSA key does not match rsa-pin: the server presented {pin}"
+        )),
+        "{text}"
+    );
+    // Refused before any credential left: no login reached the mock.
+    assert_eq!(apple_login(&server), None, "{:?}", server.log());
+
+    // Another encoding of the same key is another fingerprint.
+    let spki = start(ServerConfig {
+        spki_key: true,
+        ..mac(vec![33])
+    })
+    .await;
+    let error = connect_error(&device(&spki, "s3cret", &pin))
+        .await
+        .to_string();
+    assert!(error.contains("does not match rsa-pin"), "{error}");
+
+    // The password is still checked under the pinned key.
+    let server = start(mac(vec![30, 33, 36, 2])).await;
+    let error = connect_error(&device(&server, "nope", &pin)).await;
+    assert!(matches!(error, Error::AuthFailed(_)), "{error}");
+    assert!(!error.to_string().contains("rsa-pin"), "{error}");
+
+    // A pin is a statement about the server's key, so a server without the RSA login
+    // is refused rather than connected to another way.
+    let no_rsa = start(mac(vec![30, 2])).await;
+    let error = connect_error(&device(&no_rsa, "s3cret", &pin))
+        .await
+        .to_string();
+    assert!(
+        error.contains(
+            "rsa-pin is set, which only Apple's RSA login (security type 33) can check; this connection would use Apple Remote Desktop authentication",
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn rsa_pin_needs_the_rsa_login_and_an_account() {
+    let pin = test_key_pin();
+    let server = start(mac(vec![30, 33, 36])).await;
+    let account = || endpoint(&server, Some("s3cret"), Some("alice"));
+    // Only Apple's RSA login reads the server's key, and it is an account login.
+    for (device, expected) in [
+        (
+            with(endpoint(&server, None, None), "rsa-pin", pin.as_str()),
+            "rsa-pin needs a user name and a password: Apple's RSA login is an account login",
+        ),
+        (
+            with(with(account(), "security", "ard"), "rsa-pin", pin.as_str()),
+            "rsa-pin needs security=rsa or auto; security=ard never reads the server's RSA key",
+        ),
+        (
+            with(with(account(), "security", "srp"), "rsa-pin", pin.as_str()),
+            "security=srp never reads the server's RSA key",
+        ),
+        (
+            with(account(), "rsa-pin", "sha256:zz"),
+            "rsa-pin must look like sha256:",
+        ),
+    ] {
+        let error = VncBackend::new(&device)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(error.contains(expected), "want {expected:?}, got {error}");
+    }
+    // With an account, the pin is for `security=rsa` and for `auto`, which takes the
+    // RSA login first.
+    VncBackend::new(&with(account(), "rsa-pin", &pin)).unwrap();
+    VncBackend::new(&with(with(account(), "security", "rsa"), "rsa-pin", &pin)).unwrap();
+}
+
+#[tokio::test]
+async fn apple_logins_are_chosen_in_screen_sharings_order() {
+    // What the server offers, the device's user name and password, its `security`
+    // option, and what `describe()` must then say.
+    type Case<'a> = (
+        Vec<u8>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        &'a str,
+    );
+    let cases: [Case; 14] = [
+        (
+            vec![30, 33, 36, 35],
+            Some("alice"),
+            Some("s3cret"),
+            None,
+            "Apple RSA authentication",
+        ),
+        (
+            vec![30, 33, 35],
+            Some("alice"),
+            Some("s3cret"),
+            None,
+            "Apple RSA authentication",
+        ),
+        (
+            vec![30, 36],
+            Some("alice"),
+            Some("s3cret"),
+            None,
+            "Apple SRP authentication",
+        ),
+        // Without the new types the order is what it always was.
+        (
+            vec![30, 2],
+            Some("alice"),
+            Some("s3cret"),
+            None,
+            "Apple Remote Desktop authentication",
+        ),
+        (
+            vec![2, 30, 33, 36],
+            None,
+            Some("s3cret"),
+            None,
+            "VNC Authentication",
+        ),
+        (vec![1, 33, 36], None, None, None, "no authentication"),
+        (
+            vec![30, 33, 36],
+            Some("alice"),
+            Some("s3cret"),
+            Some("ard"),
+            "Apple Remote Desktop authentication",
+        ),
+        (
+            vec![33, 36],
+            Some("alice"),
+            Some("s3cret"),
+            Some("rsa"),
+            "Apple RSA authentication",
+        ),
+        (
+            vec![33, 2],
+            Some("alice"),
+            Some("s3cret"),
+            Some("rsa"),
+            "Apple RSA authentication",
+        ),
+        (
+            vec![36, 30],
+            Some("alice"),
+            Some("s3cret"),
+            Some("srp"),
+            "Apple SRP authentication",
+        ),
+        (
+            vec![2, 30, 33, 36],
+            None,
+            Some("s3cret"),
+            Some("vnc"),
+            "VNC Authentication",
+        ),
+        (
+            vec![1, 33, 36],
+            None,
+            None,
+            Some("none"),
+            "no authentication",
+        ),
+        (
+            vec![30],
+            Some("alice"),
+            Some("s3cret"),
+            Some("rsa"),
+            "configured for rsa",
+        ),
+        (
+            vec![30],
+            Some("alice"),
+            Some("s3cret"),
+            Some("srp"),
+            "configured for srp",
+        ),
+    ];
+    for (security, username, password, option, expected) in cases {
+        let server = start(mac(security.clone())).await;
+        let mut endpoint = endpoint(&server, password, username);
+        if let Some(option) = option {
+            endpoint.options.insert("security".into(), option.into());
+        }
+        let backend = VncBackend::new(&endpoint).unwrap();
+        let outcome = backend.connect().await;
+        let seen = match &outcome {
+            Ok(()) => backend.describe(),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            seen.contains(expected),
+            "{security:?} {:?} {:?}: {seen}",
+            endpoint.username,
+            endpoint.options
+        );
+        backend.disconnect().await;
+    }
+}
+
+#[tokio::test]
+async fn apple_logins_need_an_account() {
+    let server = start(mac(vec![36, 33])).await;
+    let error = connect_error(&with(
+        endpoint(&server, Some("s3cret"), None),
+        "security",
+        "srp",
+    ))
+    .await
+    .to_string();
+    assert!(
+        error.contains(
+            "the server requires Apple SRP authentication but the device has no user name"
+        ),
+        "{error}"
+    );
+    let error = connect_error(&with(
+        endpoint(&server, None, Some("alice")),
+        "security",
+        "srp",
+    ))
+    .await
+    .to_string();
+    assert!(
+        error.contains(
+            "the server requires Apple SRP authentication but the device has no password"
+        ),
+        "{error}"
+    );
 }

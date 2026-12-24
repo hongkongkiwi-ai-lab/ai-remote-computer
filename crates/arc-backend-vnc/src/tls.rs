@@ -22,7 +22,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroize;
 
-use crate::auth::{self, RfbVersion, SecurityPreference};
+use crate::auth::{self, Authentication, RfbVersion, SecurityPreference};
 use crate::client::{BoxReader, BoxWriter, Connected, client_init, exchange_version};
 use crate::rfb::Reader;
 
@@ -170,9 +170,20 @@ pub(crate) fn wanted(
 ) -> std::result::Result<Credentials, &'static str> {
     let password = password.filter(|p| !p.is_empty());
     match security {
-        // An explicit `ard` asks for Apple's scheme, which no VeNCrypt sub-type carries.
-        SecurityPreference::Ard => {
-            Err("security=ard asks for Apple's authentication, which no VeNCrypt sub-type carries")
+        // Apple's logins are not carried by any VeNCrypt sub-type.
+        security
+        @ (SecurityPreference::Ard | SecurityPreference::Rsa | SecurityPreference::Srp) => {
+            Err(match security {
+                SecurityPreference::Ard => {
+                    "security=ard asks for Apple's authentication, which no VeNCrypt sub-type carries"
+                }
+                SecurityPreference::Rsa => {
+                    "security=rsa asks for Apple's authentication, which no VeNCrypt sub-type carries"
+                }
+                _ => {
+                    "security=srp asks for Apple's authentication, which no VeNCrypt sub-type carries"
+                }
+            })
         }
         SecurityPreference::None => Ok(Credentials::None),
         SecurityPreference::VncAuth => password
@@ -261,8 +272,13 @@ pub(crate) fn no_tls(offered: &[u8]) -> String {
     }
 }
 
-/// Reads `tls-pin`: `sha256:` and 64 hex digits, case and colons free.
+/// Reads `tls-pin`.
 pub(crate) fn parse_pin(value: &str) -> Result<[u8; 32]> {
+    parse_digest(value, "tls-pin")
+}
+
+/// Reads a pin option: `sha256:` and 64 hex digits, case and colons free.
+pub(crate) fn parse_digest(value: &str, option: &str) -> Result<[u8; 32]> {
     let text = value.trim().to_ascii_lowercase();
     let digits: String = text
         .strip_prefix("sha256:")
@@ -272,7 +288,7 @@ pub(crate) fn parse_pin(value: &str) -> Result<[u8; 32]> {
         .collect();
     let invalid = || {
         Error::InvalidArgument(format!(
-            "vnc option tls-pin must look like sha256:{}",
+            "vnc option {option} must look like sha256:{}",
             hex(&[0xab; 32])
         ))
     };
@@ -286,7 +302,7 @@ pub(crate) fn parse_pin(value: &str) -> Result<[u8; 32]> {
     Ok(digest)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -626,7 +642,7 @@ struct Session<'a> {
     port: u16,
     username: Option<&'a str>,
     password: Option<&'a SecretString>,
-    security: SecurityPreference,
+    authentication: Authentication,
 }
 
 impl Session<'_> {
@@ -677,7 +693,7 @@ pub(crate) async fn handshake(
     port: u16,
     username: Option<&str>,
     password: Option<&SecretString>,
-    security: SecurityPreference,
+    authentication: Authentication,
 ) -> std::result::Result<Connected, Stopped> {
     let session = Session {
         settings,
@@ -685,7 +701,7 @@ pub(crate) async fn handshake(
         port,
         username,
         password,
-        security,
+        authentication,
     };
     let mut stream = stream;
     let (read, write) = tokio::io::split(&mut stream);
@@ -715,13 +731,13 @@ pub(crate) async fn handshake(
             wire.send(&[ANONYMOUS_TLS]).await?;
             drop(wire);
             let (mut reader, mut writer, certificate) = start_tls(&session, stream, true).await?;
-            let chosen = auth::negotiate(
+            let chosen = auth::negotiate_with(
                 &mut reader,
                 &mut writer,
                 version,
                 session.username,
                 session.password,
-                session.security,
+                session.authentication,
             )
             .await
             .map_err(Stopped::Failed)?;
@@ -780,13 +796,13 @@ pub(crate) async fn handshake(
                 again.extend_from_slice(&offered);
                 wire.reader.unread(&again);
             }
-            let chosen = auth::negotiate(
+            let chosen = auth::negotiate_with(
                 &mut wire.reader,
                 &mut wire.writer,
                 version,
                 session.username,
                 session.password,
-                session.security,
+                session.authentication,
             )
             .await
             .map_err(Stopped::Failed)?;
@@ -863,8 +879,12 @@ async fn choose_vencrypt(
             describe_subtypes(&offered)
         ))
     };
-    let credentials =
-        wanted(session.security, session.username, session.password).map_err(refused)?;
+    let credentials = wanted(
+        session.authentication.preference,
+        session.username,
+        session.password,
+    )
+    .map_err(refused)?;
     let subtype =
         select(&offered, credentials, session.settings.verify).map_err(|why| refused(&why))?;
     wire.send(&(subtype as u32).to_be_bytes()).await?;

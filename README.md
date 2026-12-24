@@ -50,8 +50,8 @@ Verified live:
 
 Not yet verified against real targets:
 
-- **macOS Screen Sharing** (ARD Diffie-Hellman authentication): the logon
-  and the first frame are verified on a clean macOS in CI
+- **macOS Screen Sharing** (Diffie-Hellman, RSA and SRP logins): the logon
+  and the first frame of all three are verified on a clean macOS in CI
   (`.github/workflows/live-macos.yml`). What the session shows is not: the
   hosted macOS gives a new account no session, and on the one real Mac tried
   the server refused the console account's own session after verifying the
@@ -422,7 +422,7 @@ posted to `/mcp/<agent>` counts; `/healthz` does not.
 
 | Protocol | Authentication | Notes |
 |---|---|---|
-| `vnc` | VNC password, or none | RFB 3.3/3.7/3.8; Raw, CopyRect, Hextile, Zlib, ZRLE; desktop resize; UTF-8 clipboard. Option `security=auto\|vnc\|ard\|none`. Transport: `tls=auto` (default) uses VeNCrypt X.509 when the server offers it; `tls-verify=accept-untrusted` (default) or `strict`; `tls-pin=sha256:<digest>` pins one self-signed certificate. Anonymous TLS (security type 18, and the TLSNone/TLSVNC/TLSPlain sub-types) is not supported. |
+| `vnc` | VNC password, or none | RFB 3.3/3.7/3.8; Raw, CopyRect, Hextile, Zlib, ZRLE; desktop resize; UTF-8 clipboard. Option `security=auto\|vnc\|ard\|rsa\|srp\|none`; `rsa-pin=sha256:<digest>` pins a Screen Sharing Mac's RSA key. Transport: `tls=auto` (default) uses VeNCrypt X.509 when the server offers it; `tls-verify=accept-untrusted` (default) or `strict`; `tls-pin=sha256:<digest>` pins one self-signed certificate. Anonymous TLS (security type 18, and the TLSNone/TLSVNC/TLSPlain sub-types) is not supported. |
 | `ard` | Apple Remote Desktop user + password (Diffie-Hellman), or VNC password | macOS Screen Sharing with no extra install on the Mac. The `tls` options apply when the Mac offers VeNCrypt; otherwise tunnel it through an `ssh` option. |
 | `rdp` | User + password (CredSSP/NLA or TLS) | Classic bitmap graphics (works on every Windows/xrdp). Options: `domain`, `tls=strict` (default `accept-untrusted`), `width`/`height` (both, 640-8192) to request a desktop size, `layout` for the keyboard layout id sent to the server. |
 | `rustdesk` | RustDesk password, server key | Drives an external `headless-client` (set `options.binary` or `ARC_RUSTDESK_CLIENT`). Option `server=host:port`. Experimental; no clipboard, no SSH companion. |

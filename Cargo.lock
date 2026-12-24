@@ -215,6 +215,8 @@ dependencies = [
  "getrandom 0.4.4",
  "md-5 0.11.0",
  "num-bigint 0.5.1",
+ "pbkdf2",
+ "rsa",
  "rustls",
  "rustls-native-certs",
  "serde_json",

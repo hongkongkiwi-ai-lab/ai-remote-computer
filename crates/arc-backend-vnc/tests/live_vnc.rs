@@ -16,15 +16,16 @@
 //! `ARC_TEST_VNC`.
 //!
 //! A Mac with Screen Sharing on and "VNC viewers may control screen with
-//! password" switched off is covered by the `macos` test; it needs the macOS
-//! account's user name and password and sends no input.
+//! password" switched off is covered by the `macos` tests; they need the macOS
+//! account's user name and password, pick the login with `ARC_TEST_ARD_SECURITY`
+//! (`ard`, `rsa` or `srp`, as the `security` option spells them) and send no input.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_backend_vnc::{VncBackend, VncFactory};
+use arc_backend_vnc::{SecurityPreference, VncBackend, VncFactory};
 use arc_core::backend::{BackendRegistry, SessionBackend};
 use arc_core::error::Error;
 use arc_core::input::{Command, InputOptions};
@@ -378,12 +379,15 @@ async fn live_vnc_tls_off_is_refused_by_the_tls_only_server() {
 }
 
 /// macOS Screen Sharing with "VNC viewers may control screen with password"
-/// switched off offers only Apple's own security types; `arc` uses the
-/// Diffie-Hellman one (30) with the account's user name and password:
+/// switched off offers only Apple's own security types. `ARC_TEST_ARD_SECURITY` picks the
+/// login the way the `security` option does: `ard` is Apple's Diffie-Hellman scheme (30),
+/// `rsa` the RSA envelope (33) that Screen Sharing.app itself uses, `srp` SRP alone (36).
+/// Without the variable `security=auto` decides, which is the RSA envelope on a Mac that
+/// offers it:
 ///
 /// ```sh
 /// ARC_TEST_ARD=127.0.0.1:5900 ARC_TEST_ARD_USER=<macOS account> ARC_TEST_ARD_PASSWORD=<password> \
-///   cargo test -p arc-backend-vnc --test live_vnc macos -- --ignored --nocapture
+///   ARC_TEST_ARD_SECURITY=rsa cargo test -p arc-backend-vnc --test live_vnc macos -- --ignored --nocapture
 /// ```
 ///
 /// The endpoint is somebody's real desktop, so these tests send no input.
@@ -396,6 +400,9 @@ async fn macos_session() -> Option<(Arc<SessionManager>, Arc<SessionHandle>)> {
     ) else {
         return None;
     };
+    let security =
+        SecurityPreference::parse(&std::env::var("ARC_TEST_ARD_SECURITY").unwrap_or_default())
+            .expect("ARC_TEST_ARD_SECURITY is auto, ard, rsa or srp");
     let (host, port) = address
         .rsplit_once(':')
         .expect("ARC_TEST_ARD must be host:port");
@@ -403,6 +410,14 @@ async fn macos_session() -> Option<(Arc<SessionManager>, Arc<SessionHandle>)> {
     endpoint.port = Some(port.parse().expect("numeric port"));
     endpoint.username = Some(user);
     endpoint.password = Some(SecretString::new(password));
+    if let Some(name) = match security {
+        SecurityPreference::Ard => Some("ard"),
+        SecurityPreference::Rsa => Some("rsa"),
+        SecurityPreference::Srp => Some("srp"),
+        _ => None,
+    } {
+        endpoint.options.insert("security".into(), name.into());
+    }
 
     // A first logon on the Mac builds a whole session before anything is drawn.
     let (sessions, session) = live_session_tolerant(
@@ -419,12 +434,16 @@ async fn macos_session() -> Option<(Arc<SessionManager>, Arc<SessionHandle>)> {
         summary.frame.as_ref().unwrap().width,
         summary.frame.as_ref().unwrap().height
     );
-    // The handshake must be Apple's, not the VNC password's.
+    // The handshake must be the login that was asked for, not the VNC password's.
+    let expected = match security {
+        SecurityPreference::Ard => "Apple Remote Desktop authentication",
+        SecurityPreference::Rsa => "Apple RSA authentication",
+        SecurityPreference::Srp => "Apple SRP authentication",
+        _ => "Apple ",
+    };
     assert!(
-        summary
-            .backend
-            .contains("Apple Remote Desktop authentication"),
-        "{}",
+        summary.backend.contains(expected),
+        "expected {expected:?} in {}",
         summary.backend
     );
     Some((sessions, session))

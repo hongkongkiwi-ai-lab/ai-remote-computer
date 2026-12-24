@@ -38,11 +38,12 @@ server that needs a password from a device without one is an invalid
 argument.
 
 Authentication, in order of preference when the device has a user name and
-password: Apple Remote Desktop Diffie-Hellman (type 30), VNC Authentication
-(type 2), None (1). With only a password the order is VNC Authentication,
-ARD, None. The `security` option pins one method: `auto` (default), `none`,
-`vnc` (also written `vncauth`, `vnc-auth` or `password`) or `ard` (also `dh`,
-`mac` or `username`); anything else is an invalid argument.
+password: Apple's RSA login (33), Apple's SRP login (36), Apple Remote
+Desktop Diffie-Hellman (type 30), VNC Authentication (type 2), None (1).
+With only a password the order is VNC Authentication, ARD, None. The
+`security` option pins one method: `auto` (default), `none`, `vnc` (also
+written `vncauth`, `vnc-auth` or `password`), `ard` (also `dh`, `mac` or
+`username`), `rsa` or `srp`; anything else is an invalid argument.
 
 - **VNC Authentication**: the password (8 bytes, zero padded, each byte
   bit-reversed) is the DES key; the 16-byte challenge is encrypted with DES-ECB.
@@ -50,6 +51,21 @@ ARD, None. The `security` option pins one method: `auto` (default), `none`,
   public key. The client answers with `AES-128-ECB(MD5(shared), block)` where
   `block` is 128 random bytes holding the user name at 0 and the password at 64
   (NUL-terminated), followed by its own public key.
+- **Apple's RSA login (33) and SRP login (36)** come before Diffie-Hellman
+  when a device has a user name and a password. Security types 30 to 36 are
+  Apple's own: a Mac offers 30, 33, 35 (Kerberos) and 36, and none of them is
+  one of the registered RSA-AES types. `security=auto` takes 33 first, as
+  Screen Sharing.app does. The client asks for the Mac's RSA public key and,
+  when the Mac also offers 36, runs SRP inside the RSA envelope, so the Mac
+  proves that it holds the account's verifier and the password is never
+  exposed to a machine posing as the Mac. Without 36 it sends the
+  Diffie-Hellman credential block under a random AES key wrapped to that RSA
+  key, which proves nothing about the server. `security=rsa` and
+  `security=srp` pin either login. The key's SHA-256 is logged on first use;
+  `rsa-pin=sha256:<digest>` (the form of `tls-pin`) accepts only that key and
+  refuses any path that cannot check it. The session then runs in the clear
+  as after type 30: Apple's encrypted record layer (`SetEncryption`) is not
+  implemented.
 
 Update requests: exactly one incremental request is kept outstanding so the
 server pushes changes; `refresh()` sends a non-incremental request and waits for

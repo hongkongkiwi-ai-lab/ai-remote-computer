@@ -40,6 +40,8 @@ num-bigint = "0.5"
 arc-cli = { path = "crates/arc-cli" }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 rmcp = { version = "3.16", default-features = false, features = ["server", "macros", "base64", "transport-io", "transport-streamable-http-server"] }
+pbkdf2 = "0.13"
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 rpassword = "7"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-native-certs = "0.8"

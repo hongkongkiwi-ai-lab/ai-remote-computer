@@ -12,9 +12,10 @@ description = "VNC / RFB backend with VNC Authentication and macOS Screen Sharin
 arc-core.workspace = true
 async-trait.workspace = true
 flate2.workspace = true
-getrandom.workspace = true
 md-5.workspace = true
 num-bigint.workspace = true
+pbkdf2.workspace = true
+rsa.workspace = true
 rustls-native-certs.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
@@ -29,6 +30,11 @@ workspace = true
 
 [dependencies.des]
 workspace = true
+
+[dependencies.getrandom]
+workspace = true
+# `SysRng` for the RSA crate's encryption padding.
+features = ["sys_rng"]
 
 [dev-dependencies]
 tempfile.workspace = true
