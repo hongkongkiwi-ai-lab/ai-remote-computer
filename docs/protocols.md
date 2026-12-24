@@ -172,11 +172,14 @@ password shows an error dialog and keeps the session up, which `arc` cannot
 tell from a successful logon.
 
 Keyboard layouts are verified live against xrdp with a German session
-(`.github/workflows/live-layouts.yml`): text typed as Unicode key events under
-the remote layout comes back unchanged, with and without the `layout` option,
-and `ctrl+u` discards a line. xrdp forwards the remote clipboard only after the
-client's first clipboard write, so the test writes once before reading; a
-fresh xrdp session's clipboard reads empty until then.
+(`.github/workflows/live-layouts.yml`): German text (umlauts and `ß`) typed as
+Unicode key events comes back unchanged, with and without the `layout` option,
+and `ctrl+u` discards a line. xrdp resolves Unicode key events through the
+session keymap and drops characters it cannot produce directly (in a live run,
+`é`, Japanese and Cyrillic were lost); Windows inserts Unicode events directly.
+xrdp forwards the remote clipboard only after the client's first clipboard
+write, so the test writes once before reading; a fresh xrdp session's clipboard
+reads empty until then.
 
 ## RustDesk (`rustdesk`)
 

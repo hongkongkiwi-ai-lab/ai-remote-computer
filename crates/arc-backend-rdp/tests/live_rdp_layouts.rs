@@ -19,10 +19,16 @@
 //! through the session clipboard:
 //!
 //! * the session is under the German layout: `setxkbmap -query` names it;
-//! * `printf '%s' '<text>' | xclip -selection clipboard`, with a text of
-//!   German, French, Japanese and Russian characters, comes back unchanged;
+//! * `printf '%s' '<text>' | xclip -selection clipboard`, with German text
+//!   (umlauts and `ß`), comes back unchanged;
 //! * a line is discarded with `ctrl+u`, so that only the command typed after it
 //!   runs: the key goes out as a US scan code whatever the layout.
+//!
+//! xrdp resolves Unicode key events through the session keymap and drops
+//! characters the keymap cannot produce directly; a live run lost `é` (a dead
+//! key on a German keyboard) and Japanese and Cyrillic characters. Windows
+//! inserts Unicode events directly. The test therefore types text the German
+//! keymap can produce.
 //!
 //! xrdp forwards the remote clipboard only after the client has announced its
 //! own, so every run writes a fixed text first.
@@ -42,7 +48,7 @@ use arc_core::{
     SessionManager, SessionState,
 };
 
-const TEXT: &str = "Grüße été 日本語 привет";
+const TEXT: &str = "Grüße aus Köln: Äpfel, Öl, Übung, Straße";
 const DISCARDED: &str = "ctrl-u-did-not-clear-this-line-";
 const KEPT: &str = "cleared-by-ctrl-u";
 
