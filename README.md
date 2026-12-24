@@ -607,10 +607,8 @@ live tests on Ubuntu.
 
 ## Roadmap
 
-- VNC: cursor-shape encoding; Apple's encrypted record layer for Screen Sharing
-  sessions.
+- VNC: cursor-shape encoding.
 - RDP: an optional H.264 decoder for the graphics pipeline.
-- Non-US keyboard layouts for the protocols that lack them.
 
 ## License
 

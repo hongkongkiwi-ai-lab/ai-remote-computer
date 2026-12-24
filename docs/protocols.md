@@ -81,13 +81,23 @@ Clipboard: classic `ServerCutText` (Latin-1) is always accepted; when the server
 answers the extended-clipboard advertisement, text is exchanged as UTF-8
 (`notify` → `request` → `provide`; `set` sends `provide`).
 
-Keys: X11 keysyms. Characters are sent as Unicode keysyms (`0x0100xxxx`) with
-Shift added for upper-case and symbols unless Shift is already held; Meta maps
-to `Super_L`/`Super_R` (Command on macOS).
+Keys: X11 keysyms. Characters are sent as their own keysym (the upper-case
+letter, not Shift plus the lower-case letter); named keys map to named keysyms;
+Meta maps to `Super_L`/`Super_R` (Command on macOS).
 
 `displays` reports the single framebuffer as display 0. The `back` and
 `forward` mouse buttons are not supported; the other buttons map to pointer
 buttons 1 to 3 and wheel notches to the wheel buttons.
+
+Keyboard layouts are verified live on Ubuntu against Xvfb + x11vnc desktops
+with German, French, Japanese and Russian keymaps
+(`.github/workflows/live-layouts.yml`). The test types a mixed-script line and
+reads it back through the clipboard. German, French and Japanese pass. Russian
+is a known server limit and is not run in CI: x11vnc does not deliver Unicode
+keysyms typed under its Russian keymap to the terminal. x11vnc also sends UTF-8
+in the classic cut text, which `arc` reads as Latin-1 per RFC 6143, so
+non-ASCII clipboard text from x11vnc does not round-trip; the layout test
+carries the text as hex to avoid that path.
 
 Verified live against Xvfb + x11vnc, and against a real Mac: with each of
 the three logins (33, 36 and 30) the desktop of the account's own session is
@@ -160,6 +170,13 @@ requires CredSSP, a wrong password comes back as an authentication failure
 from CredSSP, and typing and the clipboard reach the session. On xrdp a wrong
 password shows an error dialog and keeps the session up, which `arc` cannot
 tell from a successful logon.
+
+Keyboard layouts are verified live against xrdp with a German session
+(`.github/workflows/live-layouts.yml`): text typed as Unicode key events under
+the remote layout comes back unchanged, with and without the `layout` option,
+and `ctrl+u` discards a line. xrdp forwards the remote clipboard only after the
+client's first clipboard write, so the test writes once before reading; a
+fresh xrdp session's clipboard reads empty until then.
 
 ## RustDesk (`rustdesk`)
 

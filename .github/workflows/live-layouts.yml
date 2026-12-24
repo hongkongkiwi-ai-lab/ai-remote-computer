@@ -68,8 +68,9 @@ jobs:
       - name: Live VNC layouts test
         run: cargo test -p arc-backend-vnc --test live_vnc_layouts -- --ignored --nocapture
         env:
-          ARC_TEST_VNC_LAYOUTS: de=127.0.0.1:5960,fr=127.0.0.1:5961,ru=127.0.0.1:5962,jp=127.0.0.1:5963
+          ARC_TEST_VNC_LAYOUTS: de=127.0.0.1:5960,fr=127.0.0.1:5961,jp=127.0.0.1:5963
           ARC_TEST_VNC_LAYOUTS_PASSWORD: vncpass
+      # ru (5962) is a known x11vnc server limit, see live_vnc_layouts.rs.
       - name: Live RDP layouts test
         run: cargo test -p arc-backend-rdp --test live_rdp_layouts -- --ignored --nocapture
         env:
