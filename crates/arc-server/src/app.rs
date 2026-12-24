@@ -1269,28 +1269,28 @@ mod tests {
             &format!("require_approval = [\"terminal\"]\n[approval]\nurl = \"{deny_url}\"\n"),
             false,
         );
-        assert!(ask(&app, &agent, &args).await.contains("denied the action"));
+        let refusal = ask(&app, &agent, &args).await;
+        assert!(refusal.contains("denied the action"), "{refusal}");
 
         let status_url = approval_server(403, "no").await;
         let app = make_app(
             &format!("require_approval = [\"terminal\"]\n[approval]\nurl = \"{status_url}\"\n"),
             false,
         );
-        assert!(ask(&app, &agent, &args).await.contains("HTTP 403"));
+        let refusal = ask(&app, &agent, &args).await;
+        assert!(refusal.contains("HTTP 403"), "{refusal}");
 
         let garbled_url = approval_server(200, "yes please").await;
         let app = make_app(
             &format!("require_approval = [\"terminal\"]\n[approval]\nurl = \"{garbled_url}\"\n"),
             false,
         );
-        assert!(
-            ask(&app, &agent, &args)
-                .await
-                .contains("not a JSON decision")
-        );
+        let refusal = ask(&app, &agent, &args).await;
+        assert!(refusal.contains("not a JSON decision"), "{refusal}");
 
         let app = make_app("require_approval = [\"terminal\"]\n", false);
-        assert!(ask(&app, &agent, &args).await.contains("no [approval] url"));
+        let refusal = ask(&app, &agent, &args).await;
+        assert!(refusal.contains("no [approval] url"), "{refusal}");
     }
 
     #[tokio::test]
