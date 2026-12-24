@@ -1087,8 +1087,27 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        // With ARC_FAKE_PROBE set the script does nothing: the helper runs it
+        // until the kernel accepts it, because some CI disks answer "Text file
+        // busy" (ETXTBSY) for a script that was written a moment ago.
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n[ -n \"${{ARC_FAKE_PROBE:-}}\" ] && exit 0\n{body}\n"),
+        )
+        .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..200 {
+            match std::process::Command::new(&path)
+                .env("ARC_FAKE_PROBE", "1")
+                .status()
+            {
+                Ok(_) => break,
+                Err(error) if error.raw_os_error() == Some(26) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("{}: {error}", path.display()),
+            }
+        }
         path
     }
 
@@ -1312,25 +1331,12 @@ mod tests {
             scp,
         );
         let local = session.local_path("big.bin").unwrap();
-        // Some CI disks answer "Text file busy" for a script that was written a
-        // moment ago (ETXTBSY on Linux); try again before judging the result.
-        let mut attempts = 0;
-        let err = loop {
-            match session
-                .download_with("remote/big.bin", "big.bin", 1 << 20)
-                .await
-            {
-                Err(Error::Io(error))
-                    if cfg!(target_os = "linux")
-                        && error.raw_os_error() == Some(26)
-                        && attempts < 20 =>
-                {
-                    attempts += 1;
-                    time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(error) => break error,
-                Ok(_) => panic!("the download was not refused"),
-            }
+        let err = match session
+            .download_with("remote/big.bin", "big.bin", 1 << 20)
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("the download was not refused"),
         };
         assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
         assert!(!local.exists(), "the partial file was kept");
