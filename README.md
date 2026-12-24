@@ -50,7 +50,9 @@ Verified live:
 - **macOS Screen Sharing**: on a real Mac, with all three logins (Apple's
   RSA, Apple's SRP, and Apple Remote Desktop Diffie-Hellman): the desktop of
   the account's own session is drawn. The logon and the first frame of all
-  three run on a clean macOS in CI (`.github/workflows/live-macos.yml`). The
+  three run on a clean macOS in CI (`.github/workflows/live-macos.yml`), the
+  RSA and SRP ones inside Apple's encrypted record layer, which the test
+  checks through the session description. The
   account has to be allowed to be controlled on the Mac; see
   [Screen Sharing on the Mac](#screen-sharing-on-the-mac).
 

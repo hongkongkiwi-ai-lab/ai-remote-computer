@@ -113,3 +113,10 @@ path = "fuzz_targets/vnc_tight.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "vnc_record"
+path = "fuzz_targets/vnc_record.rs"
+test = false
+doc = false
+bench = false
