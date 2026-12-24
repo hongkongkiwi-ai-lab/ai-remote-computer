@@ -33,7 +33,7 @@ jobs:
           git checkout --detach --quiet FETCH_HEAD
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # hbbs is the rendezvous server, hbbr the relay; both listen on the runner's
       # loopback, where the endpoint and the sidecar reach them as 127.0.0.1:21116.
       - name: Rendezvous and relay server (hbbs, hbbr)
@@ -90,7 +90,7 @@ jobs:
           ARC_TEST_RUSTDESK_SHOT_DIR: ${{ runner.temp }}/arc-rustdesk-shots
       - name: Session screenshots
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: live-rustdesk-session
           path: ${{ runner.temp }}/arc-rustdesk-shots
