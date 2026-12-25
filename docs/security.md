@@ -47,10 +47,15 @@
   second agent connecting to the same address is refused with 403 until the
   first session closes.
 - **Approvals**: capabilities listed in `require_approval` wait for an HTTP
-  answer from a reviewer before `input`, `terminal`, `file_transfer`, mutating
+  answer from a reviewer before `input`, `terminal`, `terminal_start`,
+  `file_transfer`, mutating
   `file_manage` actions (`write`, `mkdir`, `remove`, `rename`) or a clipboard
   write runs.
   Anything but an explicit approval refuses the call (see below).
+- **Background terminal job output** is kept in gateway memory (up to the
+  per-stream cap) while the job runs and afterwards until the next start prunes
+  finished jobs or the session closes; dropping the handle kills the process.
+  It is never written to disk.
 - **MCP hosts** see `readOnlyHint`/`destructiveHint` annotations, so input can
   be gated behind user approval.
 - **Sidecar isolation**: the RustDesk sidecar's WebSocket has no authentication
@@ -128,9 +133,9 @@
   the transfer paths, verbatim. `[approval] url` may be `http://`, and
   `[approval.headers]` sits in the config file as plain text: only point it at
   an endpoint you trust, over a network you trust.
-- **Only `input`, `click_text`, `terminal`, `file_transfer`, mutating
-  `file_manage` actions and a clipboard write ask for approval.** Listing
-  another capability in `require_approval` changes nothing.
+- **Only `input`, `click_text`, `terminal`, `terminal_start`, `file_transfer`,
+  mutating `file_manage` actions and a clipboard write ask for approval.**
+  Listing another capability in `require_approval` changes nothing.
 - **Recordings hold screen contents.** `recording_start` writes every
   screenshot and the commands of every input call to a fresh directory under
   the recordings directory, or to the relative subdirectory `dir` names below

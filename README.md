@@ -218,6 +218,7 @@ as the agent `anonymous`. Non-loopback binds without tokens are refused.
 | `session_history` | The last 64 actions of the session | read-only |
 | `recording_start` / `recording_stop` | QA recording of every input and screenshot | idempotent |
 | `terminal` | Run one command on the device over SSH | destructive |
+| `terminal_start` / `terminal_status` / `terminal_cancel` | Run a background SSH command, poll partial output, or stop it | destructive |
 | `file_transfer` | Copy one file between the gateway's transfer directory and the device | destructive, idempotent |
 | `file_manage` | SSH file operations: list, stat, read/write text, mkdir, remove (never recursive), rename | destructive |
 | `reconnect` / `close_session` / `close_all_sessions` | Session lifecycle | idempotent |
@@ -364,6 +365,14 @@ host/user/port and allowlisted `ssh_options` directly.
   `exit_code`, `stdout`, `stderr`, `truncated`, `timed_out` and `duration_ms`.
   `timeout_s` defaults to 30 (at most 120); `max_output_bytes` is what is kept
   of each stream (default 16384, at most 1 MiB).
+- `terminal_start` starts a command without waiting, returns a `job_id` and a
+  first snapshot (`running`, `exit_code`, `stdout`, `stderr`, `truncated`,
+  `timed_out`, `cancelled`, `elapsed_ms`), and keeps it alive in the gateway
+  (at most 16 running jobs per session). `timeout_s` defaults to 3600 (at most
+  86400); `terminal_status` polls partial output and exit status;
+  `terminal_cancel` kills it. Jobs are killed when cancelled, after the
+  timeout, or when the session closes; `terminal_start` accepts
+  `idempotency_key` and asks for approval like `terminal`.
 - `file_transfer` copies one file with `direction` `upload` (gateway to device)
   or `download` (device to gateway) and returns the local path, remote path and
   `bytes`. `local` is a file name inside the gateway's transfer directory;
@@ -403,6 +412,8 @@ route, and the REST `input` has no `return_screenshot`.
 | `GET /api/sessions/{id}/history` | | `session_history` |
 | `POST` / `DELETE /api/sessions/{id}/recording` | POST body `{"dir": "..."}` (optional; a new or empty subdirectory of the recordings directory) | `recording_start` / `recording_stop` |
 | `POST /api/sessions/{id}/terminal` | `{"command": "uptime", "idempotency_key": "..."}` | `terminal` |
+| `POST /api/sessions/{id}/jobs` | `{"command": "sleep 5", "timeout_s": 60, "idempotency_key": "..."}` | `terminal_start` |
+| `GET` / `DELETE /api/sessions/{id}/jobs/{job_id}` | | `terminal_status` / `terminal_cancel` |
 | `POST /api/sessions/{id}/files` | `{"direction": "download", "remote": "/etc/hosts", "local": "hosts", "idempotency_key": "..."}` | `file_transfer` |
 | `POST /api/sessions/{id}/file_manage` | `{"action": "list", "path": "/etc", "idempotency_key": "..."}` | `file_manage` |
 | `ANY /mcp/{agent}` | MCP Streamable HTTP; the token must belong to `{agent}` | |

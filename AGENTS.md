@@ -87,11 +87,11 @@ when adding a tool:
 
 Facts that follow from the code, easy to get wrong:
 
-- Only `input`, `click_text`, `terminal`, `file_transfer`, mutating
-  `file_manage` actions (`write`, `mkdir`, `remove`, `rename`) and a clipboard
-  write call `approve`; listing another capability in `require_approval`
-  does nothing. An agent under `[agents.*]` uses only its own
-  `require_approval`.
+- Only `input`, `click_text`, `terminal`, `terminal_start`, `file_transfer`,
+  mutating `file_manage` actions (`write`, `mkdir`, `remove`, `rename`) and a
+  clipboard write call `approve`; listing another capability in
+  `require_approval` does nothing. An agent under `[agents.*]` uses only its
+  own `require_approval`.
 - `ssh_options` is an allowlist in `arc-ssh` (`ALLOWED_OPTIONS`): nothing that
   runs a program, forwards the agent or opens a control socket, and no
   `BatchMode` override. `SshTarget::with_option_list` splits on a comma only

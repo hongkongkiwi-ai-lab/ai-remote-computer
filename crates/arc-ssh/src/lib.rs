@@ -224,6 +224,22 @@ pub struct FileContent {
     pub truncated: bool,
 }
 
+/// A live or finished background SSH command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobSnapshot {
+    pub command: String,
+    /// `true` until the process exits or is stopped.
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    /// Either stream exceeded the output cap.
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub elapsed_ms: u64,
+}
+
 const FILE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Largest text accepted by [`SshSession::write_file`], to stay well below an
 /// argv limit and keep one request bounded.
@@ -432,6 +448,95 @@ impl SshSession {
             local,
             remote: remote_path.to_owned(),
             bytes,
+        })
+    }
+
+    /// Starts a command without waiting for it to finish and returns a handle
+    /// that can poll its captured output or cancel it. The child is killed when
+    /// all handles are dropped, when `cancel` is called, or after `timeout`.
+    pub async fn start_job(
+        &self,
+        command: &str,
+        max_output_bytes: usize,
+        timeout: Duration,
+    ) -> Result<SshJob> {
+        let destination = self.0.target.destination.as_str();
+        check_arg("command", command.trim())?;
+        if timeout.is_zero() {
+            return Err(Error::InvalidArgument(
+                "job timeout must be greater than zero".into(),
+            ));
+        }
+        let cap = max_output_bytes.clamp(1, 1 << 20);
+        let mut ssh = self.ssh()?;
+        ssh.args(["--", destination]).arg(command);
+        let mut child = ssh
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| spawn_error(&ssh, error))?;
+        let mut stdout = Stream::start(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| Error::Backend("stdout was not piped".into()))?,
+            cap,
+        );
+        let mut stderr = Stream::start(
+            child
+                .stderr
+                .take()
+                .ok_or_else(|| Error::Backend("stderr was not piped".into()))?,
+            cap,
+        );
+        let stdout_buffer = Arc::clone(&stdout.buffer);
+        let stderr_buffer = Arc::clone(&stderr.buffer);
+        let task_stdout = Arc::clone(&stdout_buffer);
+        let task_stderr = Arc::clone(&stderr_buffer);
+        let status = Arc::new(Mutex::new(JobStatus::default()));
+        let task_status = Arc::clone(&status);
+        let (cancel, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let started = Instant::now();
+        tokio::spawn(async move {
+            let outcome = tokio::select! {
+                waited = child.wait() => JobOutcome {
+                    exit_code: waited.ok().and_then(|status| status.code()),
+                    timed_out: false,
+                    cancelled: false,
+                },
+                _ = cancel_rx.changed() => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    JobOutcome { exit_code: None, timed_out: false, cancelled: true }
+                }
+                _ = time::sleep(timeout) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    JobOutcome { exit_code: None, timed_out: true, cancelled: false }
+                }
+            };
+            let _ = stdout.settle().await;
+            let _ = stderr.settle().await;
+            let truncated = task_stdout.lock().is_ok_and(|captured| captured.truncated)
+                || task_stderr.lock().is_ok_and(|captured| captured.truncated);
+            if let Ok(mut guard) = task_status.lock() {
+                guard.finished = Some(FinishedJob {
+                    exit_code: outcome.exit_code,
+                    timed_out: outcome.timed_out,
+                    cancelled: outcome.cancelled,
+                    truncated,
+                });
+            }
+        });
+        Ok(SshJob {
+            inner: Arc::new(JobInner {
+                command: command.to_owned(),
+                stdout: stdout_buffer,
+                stderr: stderr_buffer,
+                status,
+                cancel,
+                started,
+            }),
         })
     }
 
@@ -722,6 +827,93 @@ async fn limited_download(scp: &mut Command, local: &Path, max_bytes: u64) -> Re
         let _ = std::fs::remove_file(local);
     }
     run
+}
+
+/// A live handle to one background SSH command.
+#[derive(Debug, Clone)]
+pub struct SshJob {
+    inner: Arc<JobInner>,
+}
+
+#[derive(Debug)]
+struct JobInner {
+    command: String,
+    stdout: Arc<Mutex<Captured>>,
+    stderr: Arc<Mutex<Captured>>,
+    status: Arc<Mutex<JobStatus>>,
+    cancel: tokio::sync::watch::Sender<bool>,
+    started: Instant,
+}
+
+#[derive(Debug, Default)]
+struct JobStatus {
+    finished: Option<FinishedJob>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FinishedJob {
+    exit_code: Option<i32>,
+    timed_out: bool,
+    cancelled: bool,
+    truncated: bool,
+}
+
+struct JobOutcome {
+    exit_code: Option<i32>,
+    timed_out: bool,
+    cancelled: bool,
+}
+
+impl SshJob {
+    pub fn command(&self) -> &str {
+        &self.inner.command
+    }
+
+    pub fn snapshot(&self) -> JobSnapshot {
+        let (stdout, out_truncated) = captured_text(&self.inner.stdout);
+        let (stderr, err_truncated) = captured_text(&self.inner.stderr);
+        let (running, exit_code, timed_out, cancelled, truncated) = match self.inner.status.lock() {
+            Ok(status) => match status.finished {
+                Some(finished) => (
+                    false,
+                    finished.exit_code,
+                    finished.timed_out,
+                    finished.cancelled,
+                    finished.truncated,
+                ),
+                None => (true, None, false, false, out_truncated || err_truncated),
+            },
+            Err(_) => (false, None, false, false, out_truncated || err_truncated),
+        };
+        JobSnapshot {
+            command: self.inner.command.clone(),
+            running,
+            exit_code,
+            stdout,
+            stderr,
+            truncated,
+            timed_out,
+            cancelled,
+            elapsed_ms: u64::try_from(self.inner.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
+    /// Stops the job if it is still running.
+    pub fn cancel(&self) {
+        let _ = self.inner.cancel.send_replace(true);
+    }
+}
+
+fn captured_text(buffer: &Arc<Mutex<Captured>>) -> (String, bool) {
+    buffer.lock().map_or_else(
+        |_| (String::new(), false),
+        |captured| {
+            (
+                String::from_utf8_lossy(&captured.data).into_owned(),
+                captured.truncated,
+            )
+        },
+    )
 }
 
 /// A local port forwarded by a running `ssh -N -L` process. Dropping it kills that process.
@@ -1551,6 +1743,96 @@ mod tests {
         };
         assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
         assert!(!local.exists(), "the partial file was kept");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_jobs_stream_output_cancel_and_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_bin(
+            dir.path(),
+            "ssh-once",
+            r#"printf 'first\n'; sleep 0.15; printf 'second\n' >&2; exit 4"#,
+        );
+        let session = SshSession::with_binaries(
+            SshTarget::new("host"),
+            dir.path(),
+            ssh,
+            PathBuf::from("scp"),
+        );
+        let job = session
+            .start_job("do-work", 1024, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(job.command(), "do-work");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = job.snapshot();
+            if !snapshot.running {
+                assert_eq!(snapshot.exit_code, Some(4));
+                assert_eq!(snapshot.stdout, "first\n");
+                assert_eq!(snapshot.stderr, "second\n");
+                assert!(!snapshot.truncated && !snapshot.cancelled && !snapshot.timed_out);
+                break;
+            }
+            assert!(Instant::now() < deadline, "job did not finish in time");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let sleeper = fake_bin(
+            dir.path(),
+            "ssh-sleep",
+            "printf 'started\\n'; exec sleep 30",
+        );
+        let session = SshSession::with_binaries(
+            SshTarget::new("host"),
+            dir.path(),
+            sleeper.clone(),
+            PathBuf::from("scp"),
+        );
+        let job = session
+            .start_job("sleep", 1024, Duration::from_secs(30))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while job.snapshot().stdout.is_empty() {
+            assert!(Instant::now() < deadline, "job never wrote output");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        job.cancel();
+        loop {
+            let snapshot = job.snapshot();
+            if !snapshot.running {
+                assert!(snapshot.cancelled);
+                assert!(!snapshot.timed_out);
+                assert_eq!(snapshot.exit_code, None);
+                break;
+            }
+            assert!(Instant::now() < deadline, "job was not cancelled");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let session = SshSession::with_binaries(
+            SshTarget::new("host"),
+            dir.path(),
+            sleeper,
+            PathBuf::from("scp"),
+        );
+        let job = session
+            .start_job("sleep", 1024, Duration::from_millis(150))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = job.snapshot();
+            if !snapshot.running {
+                assert!(snapshot.timed_out);
+                assert!(!snapshot.cancelled);
+                break;
+            }
+            assert!(Instant::now() < deadline, "job did not time out");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[cfg(unix)]

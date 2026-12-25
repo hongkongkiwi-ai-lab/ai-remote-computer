@@ -21,6 +21,8 @@
 //! GET    /api/sessions/{id}/history
 //! POST   /api/sessions/{id}/recording        DELETE stops it
 //! POST   /api/sessions/{id}/terminal         {"command": "uptime"}          (device with `ssh`)
+//! POST   /api/sessions/{id}/jobs             {"command": "long-job"}       background SSH job
+//! GET|DELETE /api/sessions/{id}/jobs/{job_id}  poll or cancel it
 //! POST   /api/sessions/{id}/files            {"direction": "download", "remote": "/etc/hosts", "local": "hosts"}
 //! POST   /api/sessions/{id}/file_manage      {"action": "list", "path": "/etc"}
 //! ANY    /mcp/{agent}                        MCP Streamable HTTP, token must belong to {agent}
@@ -53,7 +55,7 @@ use serde_json::{Value, json};
 
 use crate::app::{
     Agent, App, ChangeReport, Expectation, FileAction, FileReport, FileRequest, ScreenDigest,
-    TextMatch, TextMatches, frame_with_marks,
+    TerminalJobReport, TextMatch, TextMatches, frame_with_marks,
 };
 use crate::auth::Tokens;
 use crate::mcp::{
@@ -116,6 +118,11 @@ pub fn router(app: Arc<App>, tokens: Arc<Tokens>, rate_limit_per_minute: u32) ->
             post(recording_start).delete(recording_stop),
         )
         .route("/api/sessions/{id}/terminal", post(terminal))
+        .route("/api/sessions/{id}/jobs", post(terminal_start))
+        .route(
+            "/api/sessions/{id}/jobs/{job_id}",
+            get(terminal_status).delete(terminal_cancel),
+        )
         .route("/api/sessions/{id}/files", post(file_transfer))
         .route("/api/sessions/{id}/file_manage", post(file_manage))
         .layer(DefaultBodyLimit::max(MAX_BODY));
@@ -979,6 +986,86 @@ pub struct TransferBody {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct TerminalStartBody {
+    /// The command line to run on the device, through its login shell.
+    pub command: String,
+    /// Seconds before the job is killed (default 3600, at most 86400).
+    #[serde(default)]
+    pub timeout_s: Option<f64>,
+    /// Bytes kept from each of stdout and stderr (default 16384).
+    #[serde(default)]
+    pub max_output_bytes: Option<usize>,
+    /// Optional key: repeating the call with the same key replays the first result.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+async fn terminal_start(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    AxumJson(body): AxumJson<TerminalStartBody>,
+) -> Result<AxumJson<TerminalJobReport>, ApiError> {
+    let key = body.idempotency_key.clone();
+    let result = state
+        .app
+        .idempotent::<TerminalJobReport>(
+            &agent,
+            "rest.terminal_start",
+            &id,
+            key.as_deref(),
+            async {
+                state.app.check_terminal(&agent, &id, &body.command)?;
+                let timeout = body.timeout_s.unwrap_or(3600.0).clamp(1.0, 86_400.0);
+                let max_bytes = body.max_output_bytes.unwrap_or(16 * 1024).min(1 << 20);
+                state
+                    .app
+                    .approve(
+                        &agent,
+                        &state.app.target(&id),
+                        Capability::Terminal,
+                        &format!("run `{}` in the background", body.command),
+                        "POST /jobs",
+                        &json!({
+                            "command": body.command,
+                            "timeout_s": timeout,
+                            "max_output_bytes": max_bytes,
+                        }),
+                    )
+                    .await?;
+                state
+                    .app
+                    .terminal_start(
+                        &agent,
+                        &id,
+                        &body.command,
+                        Duration::from_secs_f64(timeout),
+                        max_bytes,
+                    )
+                    .await
+            },
+        )
+        .await;
+    result.map(AxumJson).map_err(ApiError::from)
+}
+
+async fn terminal_status(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path((id, job_id)): Path<(String, String)>,
+) -> Result<AxumJson<TerminalJobReport>, ApiError> {
+    Ok(AxumJson(state.app.terminal_status(&agent, &id, &job_id)?))
+}
+
+async fn terminal_cancel(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path((id, job_id)): Path<(String, String)>,
+) -> Result<AxumJson<TerminalJobReport>, ApiError> {
+    Ok(AxumJson(state.app.terminal_cancel(&agent, &id, &job_id)?))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct FileManageBody {
     pub action: FileAction,
     pub path: String,
@@ -1593,6 +1680,26 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
         assert!(String::from_utf8_lossy(&body).contains("no `ssh` option"));
+        let (status, body) = call(
+            &router,
+            "POST",
+            &format!("/api/sessions/{id}/jobs"),
+            Some(token),
+            Some(r#"{"command":"sleep 5"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert!(String::from_utf8_lossy(&body).contains("no `ssh` option"));
+        let (status, body) = call(
+            &router,
+            "GET",
+            &format!("/api/sessions/{id}/jobs/j-missing"),
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8_lossy(&body).contains("terminal job"));
 
         // Waiting reports against the frame from before the wait.
         let (status, body) = call(

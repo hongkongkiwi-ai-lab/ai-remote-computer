@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use crate::app::{
     Agent, App, ChangeReport, Expectation, ExpectationReport, FileAction, FileReport, FileRequest,
-    ScreenDigest, TextMatch, TextMatches,
+    ScreenDigest, TerminalJobReport, TextMatch, TextMatches,
 };
 
 /// A repeated command that had no effect this many times is flagged.
@@ -32,6 +32,8 @@ const DEFAULT_SETTLE_MS: u64 = 250;
 const DEFAULT_TERMINAL_OUTPUT: usize = 16 * 1024;
 /// Longest terminal command run.
 const MAX_TERMINAL_SECONDS: f64 = 120.0;
+/// Longest lifetime of a background terminal job.
+const MAX_JOB_SECONDS: f64 = 86_400.0;
 
 #[derive(Clone)]
 pub struct ArcMcp {
@@ -363,6 +365,31 @@ pub struct TerminalArgs {
     /// Optional key: repeating the call with the same key replays the first result without running the command again.
     #[serde(default)]
     pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct TerminalStartArgs {
+    /// Session id returned by `connect`.
+    pub id: String,
+    /// The command line to run on the device, through its login shell.
+    pub command: String,
+    /// Seconds before the background job is killed (default 3600, at most 86400).
+    #[serde(default)]
+    pub timeout_s: Option<f64>,
+    /// Bytes kept from each of stdout and stderr (default 16384).
+    #[serde(default)]
+    pub max_output_bytes: Option<usize>,
+    /// Optional key: repeating the call with the same key replays the first result.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct TerminalJobArgs {
+    /// Session id returned by `connect`.
+    pub id: String,
+    /// Job id returned by `terminal_start`.
+    pub job_id: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -1294,6 +1321,115 @@ impl ArcMcp {
             .map(Json)
             .map_err(mcp_error);
         self.typed("file_transfer", &args.id, started, result).await
+    }
+
+    #[tool(
+        name = "terminal_start",
+        description = "Start a long-running command on the device over its SSH connection without waiting for it to finish. Returns a job id and the first snapshot; poll with terminal_status and stop with terminal_cancel. The job is killed when cancelled, after timeout_s (default 3600), or when the session closes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn terminal_start(
+        &self,
+        Parameters(args): Parameters<TerminalStartArgs>,
+    ) -> Result<Json<TerminalJobReport>, McpError> {
+        let started = Instant::now();
+        let key = args.idempotency_key.clone();
+        let result = self
+            .app
+            .idempotent(
+                &self.agent,
+                "mcp.terminal_start",
+                &args.id,
+                key.as_deref(),
+                async {
+                    self.app
+                        .check_terminal(&self.agent, &args.id, &args.command)?;
+                    let timeout = args.timeout_s.unwrap_or(3600.0).clamp(1.0, MAX_JOB_SECONDS);
+                    let max_bytes = args
+                        .max_output_bytes
+                        .unwrap_or(DEFAULT_TERMINAL_OUTPUT)
+                        .min(1 << 20);
+                    let target = self.app.target(&args.id);
+                    self.app
+                        .approve(
+                            &self.agent,
+                            &target,
+                            Capability::Terminal,
+                            &format!("run `{}` in the background", args.command),
+                            "terminal_start",
+                            &json!({
+                                "command": args.command,
+                                "timeout_s": timeout,
+                                "max_output_bytes": max_bytes,
+                            }),
+                        )
+                        .await?;
+                    self.app
+                        .terminal_start(
+                            &self.agent,
+                            &args.id,
+                            &args.command,
+                            Duration::from_secs_f64(timeout),
+                            max_bytes,
+                        )
+                        .await
+                },
+            )
+            .await
+            .map(Json)
+            .map_err(mcp_error);
+        self.typed("terminal_start", &args.id, started, result)
+            .await
+    }
+
+    #[tool(
+        name = "terminal_status",
+        description = "Poll a background terminal job started with terminal_start: whether it is running, its exit code, the stdout/stderr kept so far, truncation, timeout, cancellation and elapsed time.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn terminal_status(
+        &self,
+        Parameters(args): Parameters<TerminalJobArgs>,
+    ) -> Result<Json<TerminalJobReport>, McpError> {
+        let started = Instant::now();
+        let result = self
+            .app
+            .terminal_status(&self.agent, &args.id, &args.job_id)
+            .map(Json)
+            .map_err(mcp_error);
+        self.typed("terminal_status", &args.id, started, result)
+            .await
+    }
+
+    #[tool(
+        name = "terminal_cancel",
+        description = "Stop a background terminal job started with terminal_start and return its final snapshot. Cancelling a finished job returns its last result.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn terminal_cancel(
+        &self,
+        Parameters(args): Parameters<TerminalJobArgs>,
+    ) -> Result<Json<TerminalJobReport>, McpError> {
+        let started = Instant::now();
+        let result = self
+            .app
+            .terminal_cancel(&self.agent, &args.id, &args.job_id)
+            .map(Json)
+            .map_err(mcp_error);
+        self.typed("terminal_cancel", &args.id, started, result)
+            .await
     }
 
     #[tool(

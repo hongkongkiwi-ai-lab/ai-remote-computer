@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,8 @@ use arc_core::{Frame, SessionHandle, SessionManager, StepRecord};
 use arc_ocr::{OcrEngine, TextBox, center, draw_marks, find};
 use arc_policy::{Capability, Policy};
 use arc_ssh::{
-    CommandOutput, Direction, FileTransfer, SshSession, SshTarget, Tunnel, target_from_endpoint,
+    CommandOutput, Direction, FileTransfer, JobSnapshot, SshJob, SshSession, SshTarget, Tunnel,
+    target_from_endpoint,
 };
 use arc_store::{DeviceStore, DeviceSummary};
 use schemars::JsonSchema;
@@ -276,6 +278,32 @@ pub struct App {
     pub audit: Option<Arc<AuditLog>>,
     meta: Arc<Mutex<HashMap<String, SessionMeta>>>,
     idempotency: IdempotencyCache,
+    jobs: Arc<Mutex<HashMap<String, JobEntry>>>,
+}
+
+struct JobEntry {
+    agent: Agent,
+    session: String,
+    job: SshJob,
+}
+
+/// Running jobs kept per session; finished ones are pruned on the next start.
+const MAX_TERMINAL_JOBS: usize = 16;
+static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
+
+/// Result of starting, polling or cancelling a background SSH command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalJobReport {
+    pub job_id: String,
+    pub command: String,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub elapsed_ms: u64,
 }
 
 /// One completed idempotent result and when it finished.
@@ -307,6 +335,7 @@ impl App {
             audit: None,
             meta: Arc::new(Mutex::new(HashMap::new())),
             idempotency: Arc::new(Mutex::new(HashMap::new())),
+            jobs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -662,6 +691,9 @@ impl App {
         if let Ok(mut metas) = self.lock_meta() {
             metas.retain(|id, _| live.iter().any(|live| live == id));
         }
+        if let Ok(mut jobs) = self.lock_jobs() {
+            jobs.retain(|_, entry| live.iter().any(|live| live == &entry.session));
+        }
     }
 
     /// A session the agent opened.
@@ -754,6 +786,9 @@ impl App {
     pub async fn close(&self, agent: &Agent, id: &str) -> Result<()> {
         self.session(agent, id)?;
         self.lock_meta()?.remove(id);
+        if let Ok(mut jobs) = self.lock_jobs() {
+            jobs.retain(|_, entry| entry.session != id);
+        }
         self.sessions.close(id).await
     }
 
@@ -773,6 +808,9 @@ impl App {
                 ids
             })
             .unwrap_or_default();
+        if let Ok(mut jobs) = self.lock_jobs() {
+            jobs.retain(|_, entry| entry.agent != *agent);
+        }
         for id in &ids {
             let _ = self.sessions.close(id).await;
         }
@@ -835,6 +873,103 @@ impl App {
         self.check_terminal(agent, id, command)?;
         let (_, companion) = self.ssh(agent, id, Capability::Terminal)?;
         companion.ssh.run(command, timeout, max_output_bytes).await
+    }
+
+    /// Starts one background command on the device over SSH and keeps a handle
+    /// in the gateway for polling or cancelling.
+    pub async fn terminal_start(
+        &self,
+        agent: &Agent,
+        id: &str,
+        command: &str,
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> Result<TerminalJobReport> {
+        self.check_terminal(agent, id, command)?;
+        let (_, companion) = self.ssh(agent, id, Capability::Terminal)?;
+        {
+            let mut jobs = self.lock_jobs()?;
+            let finished: Vec<String> = jobs
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.agent == *agent && entry.session == id && !entry.job.snapshot().running
+                })
+                .map(|(job_id, _)| job_id.clone())
+                .collect();
+            for job_id in finished {
+                jobs.remove(&job_id);
+            }
+            let active = jobs
+                .values()
+                .filter(|entry| entry.agent == *agent && entry.session == id)
+                .count();
+            if active >= MAX_TERMINAL_JOBS {
+                return Err(Error::InvalidArgument(format!(
+                    "too many running terminal jobs for this session (limit {MAX_TERMINAL_JOBS})"
+                )));
+            }
+        }
+        let job = companion
+            .ssh
+            .start_job(command, max_output_bytes, timeout)
+            .await?;
+        let snapshot = job.snapshot();
+        let job_id = format!(
+            "j-{:x}-{:x}",
+            unix_millis(),
+            NEXT_JOB.fetch_add(1, Ordering::Relaxed)
+        );
+        self.lock_jobs()?.insert(
+            job_id.clone(),
+            JobEntry {
+                agent: agent.clone(),
+                session: id.to_owned(),
+                job,
+            },
+        );
+        Ok(job_report(job_id, snapshot))
+    }
+
+    /// Polls one background terminal job owned by this agent and session.
+    pub fn terminal_status(
+        &self,
+        agent: &Agent,
+        id: &str,
+        job_id: &str,
+    ) -> Result<TerminalJobReport> {
+        let job = self.terminal_job(agent, id, job_id)?;
+        Ok(job_report(job_id.to_owned(), job.snapshot()))
+    }
+
+    /// Cancels one background terminal job if it is still running.
+    pub fn terminal_cancel(
+        &self,
+        agent: &Agent,
+        id: &str,
+        job_id: &str,
+    ) -> Result<TerminalJobReport> {
+        let job = self.terminal_job(agent, id, job_id)?;
+        job.cancel();
+        Ok(job_report(job_id.to_owned(), job.snapshot()))
+    }
+
+    fn terminal_job(&self, agent: &Agent, id: &str, job_id: &str) -> Result<SshJob> {
+        let _ = self.check_session(agent, id, Capability::Terminal)?;
+        let jobs = self.lock_jobs()?;
+        jobs.get(job_id)
+            .filter(|entry| entry.agent == *agent && entry.session == id)
+            .map(|entry| entry.job.clone())
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "terminal job {job_id:?} was not found in session {id:?}"
+                ))
+            })
+    }
+
+    fn lock_jobs(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, JobEntry>>> {
+        self.jobs
+            .lock()
+            .map_err(|_| Error::Backend("terminal jobs lock poisoned".into()))
     }
 
     /// Copies one file between the transfer directory and the device.
@@ -1260,6 +1395,22 @@ impl App {
         self.lock_meta()
             .ok()
             .and_then(|metas| metas.get(id).map(|meta| meta.agent.clone()))
+    }
+}
+
+/// Converts an SSH job snapshot to the public report.
+fn job_report(job_id: String, snapshot: JobSnapshot) -> TerminalJobReport {
+    TerminalJobReport {
+        job_id,
+        command: snapshot.command,
+        running: snapshot.running,
+        exit_code: snapshot.exit_code,
+        stdout: snapshot.stdout,
+        stderr: snapshot.stderr,
+        truncated: snapshot.truncated,
+        timed_out: snapshot.timed_out,
+        cancelled: snapshot.cancelled,
+        elapsed_ms: snapshot.elapsed_ms,
     }
 }
 
