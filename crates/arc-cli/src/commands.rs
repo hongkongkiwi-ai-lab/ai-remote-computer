@@ -25,6 +25,7 @@ pub fn backends() -> Arc<BackendRegistry> {
     registry.register(Arc::new(arc_backend_rdp::RdpFactory), &[]);
     registry.register(Arc::new(arc_backend_rustdesk::RustdeskFactory), &[]);
     registry.register(Arc::new(arc_ssh::SshFactory), &[]);
+    registry.register(Arc::new(arc_backend_android::AndroidFactory), &[]);
     Arc::new(registry)
 }
 
@@ -562,6 +563,11 @@ pub async fn probe(target: &str, protocol: Protocol) -> Result<(), String> {
     }
     if protocol == Protocol::Ssh {
         return probe_ssh(address).await;
+    }
+    if protocol == Protocol::Android {
+        return Err(format!(
+            "{address}: arc probe does not support Android/ADB devices; use `arc devices test`"
+        ));
     }
     let connect = tokio::time::timeout(
         Duration::from_secs(5),

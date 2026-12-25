@@ -142,7 +142,7 @@ impl ScreenshotArgs {
             return Err("pass --device NAME or --host HOST (with --protocol)".into());
         }
         if self.device.is_none() && self.protocol.is_none() {
-            return Err("--host needs --protocol (vnc, ard, rdp, rustdesk or ssh)".into());
+            return Err("--host needs --protocol (vnc, ard, rdp, rustdesk, ssh or android)".into());
         }
         if self
             .format

@@ -470,7 +470,8 @@ posted to `/mcp/<agent>` counts; `/healthz` does not.
 | `vnc` | VNC password, or none | RFB 3.3/3.7/3.8; Raw, CopyRect, Hextile, Zlib, Tight, ZRLE (option `encodings=` narrows or reorders them); desktop resize; UTF-8 clipboard. Option `security=auto\|vnc\|ard\|rsa\|srp\|none`; `rsa-pin=sha256:<digest>` pins a Screen Sharing Mac's RSA key. Transport: `tls=auto` (default) uses VeNCrypt X.509 when the server offers it; `tls-verify=accept-untrusted` (default) or `strict`; `tls-pin=sha256:<digest>` pins one self-signed certificate. Anonymous TLS (security type 18, and the TLSNone/TLSVNC/TLSPlain sub-types) is not supported. |
 | `ard` | Apple RSA, Apple SRP or Apple Remote Desktop user + password, or VNC password | macOS Screen Sharing with no extra install on the Mac. The `tls` options apply when the Mac offers VeNCrypt; otherwise tunnel it through an `ssh` option. |
 | `rdp` | User + password (CredSSP/NLA or TLS) | Classic bitmap graphics (works on every Windows/xrdp). Options: `domain`, `graphics=pipeline` (default) or `bitmap`, `tls=strict` (default `accept-untrusted`), `width`/`height` (both, 640-8192) to request a desktop size, `layout` for the keyboard layout id sent to the server. |
-| `ssh` | SSH key/agent (`BatchMode=yes`; no prompt) | Terminal and file access with no display: `terminal` and `file_transfer` work on the device itself; `screenshot`, `input`, `clipboard` and `displays` answer that an SSH device has no display. `username` and `port` (default 22) build `[user@]host`; `ssh_options` adds allowlisted `ssh` options such as `IdentityFile=...`. |
+| `ssh` | SSH key/agent (`BatchMode=yes`; no prompt) | Terminal and file access with no display: `terminal`, `terminal_start`/`terminal_status`/`terminal_cancel`, `file_transfer` and `file_manage` work on the device itself; `screenshot`, `input`, `clipboard` and `displays` answer that an SSH device has no display. `username` and `port` (default 22) build `[user@]host`; `ssh_options` adds allowlisted `ssh` options such as `IdentityFile=...`. |
+| `android` | ADB device (`emulator-5554`, USB serial, or `host:port` with `port`) | Frames from `adb exec-out screencap -p` and input through `adb shell input` (`tap`, `swipe` for drags and long press, `text` for character keys, `keyevent` for named keys). Needs the `adb` binary (option `binary` or `ARC_ADB`); `port` runs `adb connect` first. Clipboard, wheel scrolling, mouse back/forward and app-level shortcuts are not supported; hotkeys send the key without held modifiers. |
 | `rustdesk` | RustDesk password, server key | Drives an external `headless-client` (set `options.binary` or `ARC_RUSTDESK_CLIENT`). Option `server=host:port`. Experimental; no clipboard, no SSH companion. |
 
 Options shared by every protocol that has an SSH companion (`vnc`, `ard`,
@@ -529,6 +530,7 @@ the top-level `require_approval`; a listed agent uses only its own
 | `ARC_MASTER_KEY_CMD` | Command printing the key (for password managers). |
 | `ARC_RUSTDESK_CLIENT` | Path to the `headless-client` sidecar. |
 | `ARC_SSH`, `ARC_SCP` | `ssh` and `scp` binaries for the SSH companion (default: from `PATH`). |
+| `ARC_ADB` | `adb` binary for the Android protocol (default: `adb` from `PATH`; option `binary` overrides per device). |
 
 Without a key variable a 0600 key file is created next to the store; set
 `ARC_MASTER_KEY_CMD` to keep the key in a password manager or OS keychain, or
@@ -612,8 +614,9 @@ crates/
   arc-backend-vnc/     RFB client: VNC + macOS Screen Sharing (auth, decoders, keysyms)
   arc-backend-rdp/     IronRDP-based RDP client (scancodes, Unicode input, CLIPRDR)
   arc-backend-rustdesk/ headless-client sidecar driver
+  arc-backend-android/  Android ADB backend: screencap frames and input events
   arc-ocr/             tesseract wrapper, text search, numbered markers
-  arc-ssh/             ssh/scp companion: commands, file transfers, port tunnels
+  arc-ssh/             ssh/scp companion: commands, transfers, file manage, jobs, port tunnels
   arc-store/           Encrypted device store and master-key resolution
   arc-policy/          Per-agent device allowlists, capability denies, approval rules
   arc-server/          App state, MCP tools, REST API, bearer tokens, audit log

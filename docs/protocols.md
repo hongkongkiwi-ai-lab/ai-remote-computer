@@ -193,6 +193,22 @@ built from the endpoint's `username` and `host`; explicit `port` adds
 `Screenshot`, `input`, `clipboard` and `displays` are answered as unsupported
 with "an SSH device has terminal and file access, not a remote display".
 
+## Android (`android`)
+
+`android` drives one device through the system `adb` (option `binary` or
+`ARC_ADB`, default `adb` on `PATH`). The endpoint host is the ADB serial
+(`emulator-5554` or a USB serial); when `port` is set the serial is
+`host:port` and `connect` runs `adb connect` first, then checks
+`get-state` (`device`; `offline` or `unauthorized` is an authentication
+error). Frames come from `adb exec-out screencap -p` decoded as PNG; `refresh`
+and `frame_after` capture and keep the frame generation when pixels did not
+change. Input maps characters to `adb shell input text`, Enter/Tab and named
+keys to `input keyevent KEYCODE_*`, left/middle clicks to `input tap`, left
+drags to `input swipe`, and right clicks to a long-press `input swipe` at the
+same point. Not supported: clipboard, wheel scrolling, back/forward mouse
+buttons and held modifiers for app shortcuts (hotkeys send the key event
+without modifiers).
+
 ## RustDesk (`rustdesk`)
 
 `arc` runs the external `headless-client` from the RustDesk fork

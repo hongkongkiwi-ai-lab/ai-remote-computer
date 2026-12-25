@@ -62,6 +62,11 @@
   of its own. `arc` always binds it to `127.0.0.1` on a fresh port and is its
   only client; other local users could connect to that port while a session is
   open, exactly as they could to any loopback service of yours.
+- **Android**: the `android` protocol runs the system `adb` with separate
+  arguments (`-s <serial>` or `connect <serial>`), never a local shell; input
+  text is shell-quoted for the device's `input text`. A device that is
+  `offline` or `unauthorized` is an authentication error; clipboard, wheel and
+  held modifiers are not supported.
 - **SSH**: the companion only ever runs the system `ssh` and `scp` with
   `-o BatchMode=yes` first, so nothing prompts and an unknown or changed host
   key is an error, not a question. Your `ssh_config`, `ssh-agent` and

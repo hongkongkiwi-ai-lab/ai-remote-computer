@@ -1,0 +1,22 @@
+[package]
+name = "arc-backend-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Android device backend over the system adb: screencap frames and input events"
+publish = false
+
+[dependencies]
+arc-core.workspace = true
+async-trait.workspace = true
+image.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

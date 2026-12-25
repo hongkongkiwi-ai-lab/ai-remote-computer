@@ -23,6 +23,8 @@ pub enum Protocol {
     Rustdesk,
     /// Plain SSH: terminal and file access with no remote display.
     Ssh,
+    /// Android device over ADB (`screencap` frames, `input` events).
+    Android,
 }
 
 impl Protocol {
@@ -33,6 +35,7 @@ impl Protocol {
             Protocol::Rdp => Some(3389),
             Protocol::Rustdesk => None,
             Protocol::Ssh => Some(22),
+            Protocol::Android => None,
         }
     }
 
@@ -44,16 +47,18 @@ impl Protocol {
             Protocol::Rdp => "Windows Remote Desktop",
             Protocol::Rustdesk => "RustDesk via headless-client sidecar",
             Protocol::Ssh => "SSH (terminal and files, no display)",
+            Protocol::Android => "Android device over ADB",
         }
     }
 
-    pub fn all() -> [Protocol; 5] {
+    pub fn all() -> [Protocol; 6] {
         [
             Protocol::Vnc,
             Protocol::Ard,
             Protocol::Rdp,
             Protocol::Rustdesk,
             Protocol::Ssh,
+            Protocol::Android,
         ]
     }
 }
@@ -66,6 +71,7 @@ impl fmt::Display for Protocol {
             Protocol::Rdp => "rdp",
             Protocol::Rustdesk => "rustdesk",
             Protocol::Ssh => "ssh",
+            Protocol::Android => "android",
         };
         f.write_str(name)
     }
@@ -81,8 +87,9 @@ impl FromStr for Protocol {
             "rdp" => Ok(Protocol::Rdp),
             "rustdesk" => Ok(Protocol::Rustdesk),
             "ssh" | "sftp" => Ok(Protocol::Ssh),
+            "android" | "adb" => Ok(Protocol::Android),
             other => Err(Error::InvalidArgument(format!(
-                "unknown protocol {other:?} (expected vnc, ard, rdp, rustdesk or ssh)"
+                "unknown protocol {other:?} (expected vnc, ard, rdp, rustdesk, ssh or android)"
             ))),
         }
     }

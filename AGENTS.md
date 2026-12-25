@@ -23,6 +23,11 @@ in `docs/architecture.md`, `docs/protocols.md` and `docs/security.md`.
   the clipboard.
 - `crates/arc-backend-rustdesk`: spawns `headless-client` and speaks its JSON
   WebSocket API (one request in flight at a time).
+- `crates/arc-backend-android`: drives the system `adb` (`ARC_ADB` or
+  `options.binary`): `connect` checks `get-state` (and `adb connect` when a
+  port is set), frames decode `exec-out screencap -p` PNG keeping the
+  generation when pixels match, and input builds `adb shell input ...`
+  commands (tap/swipe/text/keyevent) with shell quoting; no clipboard/wheel.
 - `crates/arc-ocr`: `OcrEngine` trait, the `tesseract` CLI wrapper (PNG on
   stdin, TSV on stdout), `find` (box grouping and matching) and `draw_marks`.
   Blocking only; callers run it on `spawn_blocking`.

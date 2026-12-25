@@ -212,6 +212,7 @@ impl BackendRegistry {
                     Protocol::Rdp => "rdp",
                     Protocol::Rustdesk => "rustdesk",
                     Protocol::Ssh => "ssh",
+                    Protocol::Android => "android",
                 },
                 "this build has no backend for the protocol; enable the matching cargo feature"
                     .into(),

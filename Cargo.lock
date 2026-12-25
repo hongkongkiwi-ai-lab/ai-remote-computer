@@ -170,6 +170,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "arc-backend-android"
+version = "0.5.0"
+dependencies = [
+ "arc-core",
+ "async-trait",
+ "image",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "arc-backend-rdp"
 version = "0.5.0"
 dependencies = [
@@ -233,6 +244,7 @@ dependencies = [
 name = "arc-cli"
 version = "0.5.0"
 dependencies = [
+ "arc-backend-android",
  "arc-backend-rdp",
  "arc-backend-rustdesk",
  "arc-backend-vnc",
