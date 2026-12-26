@@ -8,7 +8,9 @@
 //! - **Generic noVNC**: builds a `ws://`/`wss://` URL with optional `vncticket` / `path`
 
 pub mod backend;
+pub mod guacamole;
 pub use backend::{ConsoleBackend, ConsoleFactory};
+pub use guacamole::GuacamoleBackend;
 
 use arc_core::error::{Error, Result};
 use serde::{Deserialize, Serialize};

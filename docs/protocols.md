@@ -347,10 +347,16 @@ The workspace also provides clean-room protocol crates wired into `Protocol`:
   and AT-SPI.
 - **`winrm` (`arc-backend-winrm`)**: Windows Remote Management WS-Man HTTP/HTTPS
   SOAP client (default port `5985`/`5986`) for shell creation, command
-  execution, base64 stream decoding, and cleanup.
+  execution, base64 stream decoding, and cleanup. Supports synchronous
+  `terminal` calls directly via SOAP when no `ssh` companion is configured
+  (background `terminal_start`, `file_transfer`, and `file_manage` still
+  require SSH).
 - **`console` (`arc-backend-console`)**: VM and cloud console WebSocket ticket
   resolvers (default port `443`) for Proxmox VE, Apache Guacamole, VMware
-  vSphere/ESXi WebMKS, and generic noVNC endpoints.
+  vSphere/ESXi WebMKS, and generic noVNC endpoints. Proxmox, vSphere, and noVNC
+  delegate to the WebSocket RFB backend; Guacamole uses the built-in
+  `GuacamoleBackend` WebSocket client (`size`/`img`/`blob`/`end`/`copy`/`sync`,
+  clipboard streams, and mouse/key events).
 
 ## MCP resources, progress, and human handoff
 

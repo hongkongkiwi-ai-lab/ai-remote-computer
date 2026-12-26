@@ -16,7 +16,8 @@ pub mod auth;
 pub mod client;
 #[doc(hidden)]
 pub mod decode;
-mod keysym;
+#[doc(hidden)]
+pub mod keysym;
 pub mod ra2;
 #[doc(hidden)]
 pub mod record;

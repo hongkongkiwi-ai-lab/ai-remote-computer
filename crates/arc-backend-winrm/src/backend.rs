@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use arc_core::Protocol;
 use arc_core::backend::{
-    BackendCapabilities, BackendFactory, ClipboardOp, DisplayInfo, Endpoint, SessionBackend,
+    BackendCapabilities, BackendCommandOutput, BackendFactory, ClipboardOp, DisplayInfo, Endpoint,
+    SessionBackend,
 };
 use arc_core::error::{Error, Result};
 use arc_core::frame::Frame;
@@ -140,6 +141,29 @@ impl SessionBackend for WinrmBackend {
 
     async fn clipboard(&self, _op: ClipboardOp) -> Result<Option<String>> {
         Err(no_display())
+    }
+
+    async fn terminal(
+        &self,
+        command: &str,
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> Result<BackendCommandOutput> {
+        let config = self.config.clone();
+        let command = command.to_string();
+        let out = tokio::task::spawn_blocking(move || {
+            WinrmClient::new(config).run_command_with_limits(&command, timeout, max_output_bytes)
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("winrm command task failed: {e}")))??;
+        Ok(BackendCommandOutput {
+            stdout: out.stdout,
+            stderr: out.stderr,
+            exit_code: out.exit_code,
+            truncated: out.truncated,
+            timed_out: out.timed_out,
+            duration_ms: out.duration_ms,
+        })
     }
 
     async fn disconnect(&self) {
