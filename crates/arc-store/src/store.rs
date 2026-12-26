@@ -434,7 +434,7 @@ mod tests {
             MasterKey::from_base64("c2hvcnQ=").is_err(),
             "keys must be 32 bytes"
         );
-        assert!(!MasterKey::from_base64("***").is_ok());
+        assert!(MasterKey::from_base64("***").is_err());
         assert_eq!(format!("{key:?}"), "MasterKey(<redacted>)");
     }
 

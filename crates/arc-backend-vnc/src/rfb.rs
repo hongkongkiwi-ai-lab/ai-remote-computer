@@ -11,6 +11,7 @@ pub(crate) const ENC_TIGHT: i32 = 7;
 pub(crate) const ENC_ZRLE: i32 = 16;
 pub(crate) const ENC_DESKTOP_SIZE: i32 = -223;
 pub(crate) const ENC_LAST_RECT: i32 = -224;
+pub(crate) const ENC_CURSOR: i32 = -239;
 pub(crate) const ENC_EXT_DESKTOP_SIZE: i32 = -308;
 pub(crate) const ENC_EXT_CLIPBOARD: i32 = 0xc0a1e5ce_u32 as i32;
 
@@ -62,9 +63,17 @@ pub(crate) fn parse_encodings(value: &str) -> Result<Vec<i32>> {
 /// The list `SetEncodings` carries: the pixel encodings, then the pseudo-encodings. `apple`
 /// leaves out the one macOS Screen Sharing closes the connection on ("text clipboard size
 /// out of range"), so the clipboard stays the classic Latin-1 cut text there.
+#[cfg(test)]
 pub(crate) fn client_encodings(pixel: &[i32], apple: bool) -> Vec<i32> {
+    client_encodings_with_cursor(pixel, apple, false)
+}
+
+pub(crate) fn client_encodings_with_cursor(pixel: &[i32], apple: bool, cursor: bool) -> Vec<i32> {
     let mut encodings = pixel.to_vec();
     encodings.extend([ENC_DESKTOP_SIZE, ENC_EXT_DESKTOP_SIZE, ENC_LAST_RECT]);
+    if cursor {
+        encodings.push(ENC_CURSOR);
+    }
     if !apple {
         encodings.push(ENC_EXT_CLIPBOARD);
     }

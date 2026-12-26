@@ -41,6 +41,7 @@ use tokio::sync::mpsc;
 use crate::auth::vnc_auth_response;
 use crate::client::VncBackend;
 use crate::record;
+use crate::rfb::ENC_CURSOR;
 use crate::rfb::{
     CLIP_ACTION_CAPS, CLIP_ACTION_NOTIFY, CLIP_ACTION_PROVIDE, CLIP_ACTION_REQUEST,
     CLIP_FORMAT_TEXT, ENC_APPLE_REKEY, ENC_COPYRECT, ENC_DESKTOP_SIZE, ENC_EXT_CLIPBOARD,
@@ -1423,6 +1424,7 @@ async fn connects_without_auth_and_receives_the_first_full_frame() {
         ENC_DESKTOP_SIZE,
         ENC_EXT_DESKTOP_SIZE,
         ENC_LAST_RECT,
+        ENC_CURSOR,
         ENC_EXT_CLIPBOARD,
     ])));
     backend.disconnect().await;
@@ -2720,6 +2722,7 @@ async fn the_encodings_option_decides_what_is_advertised() {
             ENC_DESKTOP_SIZE,
             ENC_EXT_DESKTOP_SIZE,
             ENC_LAST_RECT,
+            ENC_CURSOR,
             ENC_EXT_CLIPBOARD,
         ])
     );

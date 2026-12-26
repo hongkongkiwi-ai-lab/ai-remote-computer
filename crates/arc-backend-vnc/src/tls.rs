@@ -170,21 +170,23 @@ pub(crate) fn wanted(
 ) -> std::result::Result<Credentials, &'static str> {
     let password = password.filter(|p| !p.is_empty());
     match security {
-        // Apple's logins are not carried by any VeNCrypt sub-type.
-        security
-        @ (SecurityPreference::Ard | SecurityPreference::Rsa | SecurityPreference::Srp) => {
-            Err(match security {
-                SecurityPreference::Ard => {
-                    "security=ard asks for Apple's authentication, which no VeNCrypt sub-type carries"
-                }
-                SecurityPreference::Rsa => {
-                    "security=rsa asks for Apple's authentication, which no VeNCrypt sub-type carries"
-                }
-                _ => {
-                    "security=srp asks for Apple's authentication, which no VeNCrypt sub-type carries"
-                }
-            })
-        }
+        // Apple's logins and RealVNC RSA-AES are not carried by any VeNCrypt sub-type.
+        security @ (SecurityPreference::Ard
+        | SecurityPreference::Rsa
+        | SecurityPreference::Srp
+        | SecurityPreference::Ra2
+        | SecurityPreference::Ra2ne) => Err(match security {
+            SecurityPreference::Ard => {
+                "security=ard asks for Apple's authentication, which no VeNCrypt sub-type carries"
+            }
+            SecurityPreference::Rsa => {
+                "security=rsa asks for Apple's authentication, which no VeNCrypt sub-type carries"
+            }
+            SecurityPreference::Ra2 | SecurityPreference::Ra2ne => {
+                "security=ra2/ra2ne asks for RealVNC RSA-AES, which no VeNCrypt sub-type carries"
+            }
+            _ => "security=srp asks for Apple's authentication, which no VeNCrypt sub-type carries",
+        }),
         SecurityPreference::None => Ok(Credentials::None),
         SecurityPreference::VncAuth => password
             .map(|_| Credentials::Vnc)
@@ -536,6 +538,11 @@ impl ServerCertVerifier for Verifier {
             _ => self.algorithms.supported_schemes(),
         }
     }
+}
+
+pub(crate) fn custom_verifier(verify: Verify) -> Result<Arc<dyn ServerCertVerifier>> {
+    let (_config, verifier) = client_config(verify)?;
+    Ok(verifier)
 }
 
 fn client_config(verify: Verify) -> Result<(Arc<rustls::ClientConfig>, Arc<Verifier>)> {

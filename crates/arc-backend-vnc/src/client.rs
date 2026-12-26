@@ -31,15 +31,16 @@ use crate::keysym;
 use crate::record::{self, Encryption};
 use crate::rfb::{
     CLIENT_FORMAT, CLIP_ACTION_CAPS, CLIP_ACTION_NOTIFY, CLIP_ACTION_PROVIDE, CLIP_ACTION_REQUEST,
-    CLIP_FORMAT_TEXT, ClientMsg, ENC_COPYRECT, ENC_DESKTOP_SIZE, ENC_EXT_DESKTOP_SIZE, ENC_HEXTILE,
-    ENC_LAST_RECT, ENC_RAW, ENC_TIGHT, ENC_ZLIB, ENC_ZRLE, MASK_LEFT, MASK_MIDDLE, MASK_RIGHT,
-    MASK_WHEEL_DOWN, MASK_WHEEL_LEFT, MASK_WHEEL_RIGHT, MASK_WHEEL_UP, MAX_FRAMEBUFFER_PIXELS,
-    MSG_APPLE_MISC_STATUS, MSG_BELL, MSG_FRAMEBUFFER_UPDATE, MSG_SERVER_CUT_TEXT,
-    MSG_SET_COLOUR_MAP_ENTRIES, PIXEL_ENCODINGS, PixelFormat, Reader, client_encodings,
-    parse_encodings,
+    CLIP_FORMAT_TEXT, ClientMsg, ENC_COPYRECT, ENC_CURSOR, ENC_DESKTOP_SIZE, ENC_EXT_DESKTOP_SIZE,
+    ENC_HEXTILE, ENC_LAST_RECT, ENC_RAW, ENC_TIGHT, ENC_ZLIB, ENC_ZRLE, MASK_LEFT, MASK_MIDDLE,
+    MASK_RIGHT, MASK_WHEEL_DOWN, MASK_WHEEL_LEFT, MASK_WHEEL_RIGHT, MASK_WHEEL_UP,
+    MAX_FRAMEBUFFER_PIXELS, MSG_APPLE_MISC_STATUS, MSG_BELL, MSG_FRAMEBUFFER_UPDATE,
+    MSG_SERVER_CUT_TEXT, MSG_SET_COLOUR_MAP_ENTRIES, PIXEL_ENCODINGS, PixelFormat, Reader,
+    client_encodings_with_cursor, parse_encodings,
 };
 use crate::tight::Tight;
 use crate::tls;
+use crate::ws;
 
 /// Longest wait for the remote to deliver a complete frame after a request.
 const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
@@ -50,6 +51,17 @@ const ADVERTISED_CLIPBOARD_MAX: u32 = 1 << 20;
 /// Wheel notches accepted in one input batch.
 const MAX_WHEEL_NOTCHES: i32 = 200;
 
+/// Decoded cursor pseudo-encoding (RFB encoding `-239`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorShape {
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub width: u16,
+    pub height: u16,
+    /// RGBA8888 pixels with alpha set from the 1-bit transparency bitmask.
+    pub rgba: Vec<u8>,
+}
+
 pub struct Shared {
     pub fb: Mutex<Framebuffer>,
     /// Bumped for every published frame.
@@ -57,6 +69,8 @@ pub struct Shared {
     /// Bumped whenever a FramebufferUpdate finishes.
     pub updates: watch::Sender<u64>,
     pub clipboard: watch::Sender<Option<Arc<String>>>,
+    /// Latest server cursor shape if encoding `-239` was sent.
+    pub cursor: Mutex<Option<CursorShape>>,
     /// `Some` once the connection has ended.
     pub closed: watch::Sender<Option<Error>>,
     pub clipboard_caps: Mutex<ClipboardCaps>,
@@ -322,6 +336,43 @@ impl Shared {
                 let screens = reader.u8().await?;
                 reader.skip(3 + 16 * usize::from(screens)).await?;
                 resized |= self.resize(width as u32, height as u32)?;
+                continue;
+            }
+            // Cursor pseudo-encoding (-239): x/y hold hotspot, width/height hold cursor size.
+            // Payload is w*h pixels in CLIENT_FORMAT followed by ceil(w/8)*h bitmask bytes.
+            if encoding == ENC_CURSOR {
+                let pixel_bytes = width
+                    .saturating_mul(height)
+                    .saturating_mul(CLIENT_FORMAT.bytes_per_pixel());
+                let mask_stride = width.div_ceil(8);
+                let mask_bytes = mask_stride.saturating_mul(height);
+                if width > 512 || height > 512 {
+                    return Err(Error::Protocol(format!(
+                        "cursor pseudo-encoding too large: {width}x{height}"
+                    )));
+                }
+                let mut pixels = vec![0u8; pixel_bytes];
+                reader.exact(&mut pixels).await?;
+                let mut mask = vec![0u8; mask_bytes];
+                reader.exact(&mut mask).await?;
+                for row in 0..height {
+                    for col in 0..width {
+                        let bit = (mask[row * mask_stride + col / 8] >> (7 - (col % 8))) & 1;
+                        let idx = (row * width + col) * 4;
+                        if idx + 3 < pixels.len() {
+                            pixels[idx + 3] = if bit == 1 { 255 } else { 0 };
+                        }
+                    }
+                }
+                if let Ok(mut cursor) = self.cursor.lock() {
+                    *cursor = Some(CursorShape {
+                        hotspot_x: x as u16,
+                        hotspot_y: y as u16,
+                        width: width as u16,
+                        height: height as u16,
+                        rgba: pixels,
+                    });
+                }
                 continue;
             }
             let (fb_w, fb_h) = {
@@ -690,6 +741,7 @@ pub struct VncBackend {
     encryption: Encryption,
     username: Option<String>,
     password: Option<SecretString>,
+    ws: Option<ws::WsConfig>,
     shared: Arc<Shared>,
     traffic: Arc<Traffic>,
     reader_task: AsyncMutex<Option<JoinHandle<()>>>,
@@ -741,6 +793,15 @@ impl VncBackend {
                 security.describe()
             )));
         }
+        let ws = ws::WsConfig::from_endpoint(
+            &endpoint.host,
+            port,
+            endpoint.option("ws"),
+            endpoint.option("ws-path"),
+            endpoint.option("origin"),
+            endpoint.option("ticket"),
+            tls.mode,
+        )?;
         let blank: Arc<[u8]> = Arc::from(vec![0u8; 0]);
         Ok(Self {
             host: endpoint.host.clone(),
@@ -755,6 +816,7 @@ impl VncBackend {
             encryption,
             username: endpoint.username.clone(),
             password: endpoint.password.clone(),
+            ws,
             shared: Arc::new(Shared {
                 fb: Mutex::new(Framebuffer {
                     width: 0,
@@ -769,6 +831,7 @@ impl VncBackend {
                 generation: watch::channel(0).0,
                 updates: watch::channel(0).0,
                 clipboard: watch::channel(None).0,
+                cursor: Mutex::new(None),
                 closed: watch::channel(Some(Error::ConnectionClosed("not connected".into()))).0,
                 clipboard_caps: Mutex::new(ClipboardCaps::default()),
                 writer: AsyncMutex::new(None),
@@ -810,12 +873,9 @@ impl VncBackend {
         Ok(stream)
     }
 
-    /// The plain handshake, unchanged for `tls=off`.
-    async fn plain_handshake(&self, stream: TcpStream) -> Result<Connected> {
-        let (read, write) = stream.into_split();
-        let read: BoxReader = Box::new(read);
+    /// The plain RFB handshake over any AsyncRead/AsyncWrite stream (TCP or WebSocket).
+    async fn stream_handshake(&self, read: BoxReader, mut writer: BoxWriter) -> Result<Connected> {
         let mut reader = Reader::new(read);
-        let mut writer: BoxWriter = Box::new(write);
 
         let mut hello = [0u8; 12];
         reader.exact(&mut hello).await?;
@@ -852,9 +912,20 @@ impl VncBackend {
         })
     }
 
+    /// The plain handshake, unchanged for `tls=off`.
+    async fn plain_handshake(&self, stream: TcpStream) -> Result<Connected> {
+        let (read, write) = stream.into_split();
+        self.stream_handshake(Box::new(read), Box::new(write)).await
+    }
+
     /// Connects and runs the security handshake. With `tls=auto`, a server whose TLS
     /// this client cannot use gets a second connection without TLS.
     async fn connect_handshake(&self) -> Result<Connected> {
+        if let Some(ref ws_cfg) = self.ws {
+            let stream = ws::connect(ws_cfg, self.tls).await?;
+            let (read, write) = tokio::io::split(stream);
+            return self.stream_handshake(Box::new(read), Box::new(write)).await;
+        }
         let mut settings = self.tls;
         loop {
             let stream = self.open_socket().await?;
@@ -951,7 +1022,7 @@ impl VncBackend {
         let apple = self.protocol == Protocol::Ard;
         let mut setup = vec![
             ClientMsg::SetPixelFormat(CLIENT_FORMAT),
-            ClientMsg::SetEncodings(client_encodings(&self.encodings, apple)),
+            ClientMsg::SetEncodings(client_encodings_with_cursor(&self.encodings, apple, true)),
         ];
         if !apple {
             setup.push(ClientMsg::CutTextExtended(clipboard_caps_payload()));

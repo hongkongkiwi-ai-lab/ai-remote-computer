@@ -50,10 +50,23 @@ struct Companion {
     _tunnel: Option<Tunnel>,
 }
 
+/// Human handoff pause state for a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HandoffState {
+    pub paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
+}
+
 struct SessionMeta {
     agent: Agent,
     endpoint: Endpoint,
     companion: Option<Arc<Companion>>,
+    handoff: HandoffState,
 }
 
 /// One located word or phrase, in frame pixels.
@@ -672,6 +685,7 @@ impl App {
                 agent: agent.clone(),
                 endpoint,
                 companion,
+                handoff: HandoffState::default(),
             },
         );
         unclaimed.armed = false;
@@ -771,7 +785,81 @@ impl App {
             });
         }
         self.check(agent, device.as_deref(), capability)?;
+        if matches!(
+            capability,
+            Capability::Input | Capability::Terminal | Capability::FileTransfer
+        ) {
+            self.check_not_paused(agent, id)?;
+        }
         Ok(handle)
+    }
+
+    /// Rejects mutating actions while a session is paused for human handoff.
+    pub fn check_not_paused(&self, agent: &Agent, id: &str) -> Result<()> {
+        let handoff = self
+            .lock_meta()?
+            .get(id)
+            .map(|meta| meta.handoff.clone())
+            .unwrap_or_default();
+        if handoff.paused {
+            let reason = handoff
+                .reason
+                .as_deref()
+                .unwrap_or("human operator has control");
+            return Err(Error::AccessDenied {
+                agent: agent.name.clone(),
+                reason: format!("session {id} is paused for human handoff: {reason}"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Returns the current human handoff state for a session.
+    pub fn handoff_status(&self, agent: &Agent, id: &str) -> Result<HandoffState> {
+        let _ = self.session(agent, id)?;
+        Ok(self
+            .lock_meta()?
+            .get(id)
+            .map(|meta| meta.handoff.clone())
+            .unwrap_or_default())
+    }
+
+    /// Pauses agent input, terminal, file-transfer, and clipboard-write calls on a session
+    /// so a human operator can take over safely.
+    pub fn request_handoff(
+        &self,
+        agent: &Agent,
+        id: &str,
+        reason: Option<String>,
+    ) -> Result<HandoffState> {
+        let _ = self.session(agent, id)?;
+        let since_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .ok();
+        let state = HandoffState {
+            paused: true,
+            reason: reason.and_then(|r| {
+                let trimmed = r.trim().to_string();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }),
+            requested_by: Some(agent.name.clone()),
+            since_ms,
+        };
+        if let Some(meta) = self.lock_meta()?.get_mut(id) {
+            meta.handoff = state.clone();
+        }
+        Ok(state)
+    }
+
+    /// Clears a human handoff pause so the agent can resume acting on the session.
+    pub fn resume_handoff(&self, agent: &Agent, id: &str) -> Result<HandoffState> {
+        let _ = self.session(agent, id)?;
+        let state = HandoffState::default();
+        if let Some(meta) = self.lock_meta()?.get_mut(id) {
+            meta.handoff = state.clone();
+        }
+        Ok(state)
     }
 
     /// Connects a closed or failed session again, keeping its id. The policy

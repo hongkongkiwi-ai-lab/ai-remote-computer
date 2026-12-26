@@ -20,6 +20,8 @@
 //! POST   /api/sessions/{id}/wait_for_text    {"query": "Done", "timeout_s": 20}
 //! GET    /api/sessions/{id}/history
 //! POST   /api/sessions/{id}/recording        DELETE stops it
+//! GET    /api/sessions/{id}/handoff          POST pauses for human | DELETE resumes
+//! GET    /api/sessions/{id}/live             self-contained HTML live viewer page
 //! POST   /api/sessions/{id}/terminal         {"command": "uptime"}          (device with `ssh`)
 //! POST   /api/sessions/{id}/jobs             {"command": "long-job"}       background SSH job
 //! GET|DELETE /api/sessions/{id}/jobs/{job_id}  poll or cancel it
@@ -117,6 +119,13 @@ pub fn router(app: Arc<App>, tokens: Arc<Tokens>, rate_limit_per_minute: u32) ->
             "/api/sessions/{id}/recording",
             post(recording_start).delete(recording_stop),
         )
+        .route(
+            "/api/sessions/{id}/handoff",
+            get(get_handoff)
+                .post(request_handoff)
+                .delete(resume_handoff),
+        )
+        .route("/api/sessions/{id}/live", get(live_view))
         .route("/api/sessions/{id}/terminal", post(terminal))
         .route("/api/sessions/{id}/jobs", post(terminal_start))
         .route(
@@ -673,6 +682,7 @@ async fn set_clipboard(
             let handle = state
                 .app
                 .check_session(&agent, &id, Capability::Clipboard)?;
+            state.app.check_not_paused(&agent, &id)?;
             state
                 .app
                 .approve(
@@ -909,6 +919,140 @@ async fn recording_stop(
     Ok(AxumJson(
         json!({ "dir": dir.map(|dir| dir.display().to_string()) }),
     ))
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct HandoffBody {
+    /// Why control is being handed to a human operator.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+async fn get_handoff(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+) -> Result<AxumJson<Value>, ApiError> {
+    let handoff = state.app.handoff_status(&agent, &id)?;
+    Ok(AxumJson(json!(handoff)))
+}
+
+async fn request_handoff(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    body: Option<AxumJson<HandoffBody>>,
+) -> Result<AxumJson<Value>, ApiError> {
+    let reason = body.and_then(|AxumJson(b)| b.reason);
+    let handoff = state.app.request_handoff(&agent, &id, reason)?;
+    Ok(AxumJson(json!(handoff)))
+}
+
+async fn resume_handoff(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+) -> Result<AxumJson<Value>, ApiError> {
+    let handoff = state.app.resume_handoff(&agent, &id)?;
+    Ok(AxumJson(json!(handoff)))
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+async fn live_view(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = state
+        .app
+        .check_session(&agent, &id, Capability::Screenshot)?;
+    let safe_id = escape_html(&id);
+    let js_id = serde_json::to_string(&id)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace("</", "<\\/");
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>arc live view — {safe_id}</title>
+<style>
+  body {{ margin: 0; font-family: system-ui, sans-serif; background: #111; color: #eee; }}
+  header {{ display: flex; gap: 12px; align-items: center; padding: 10px 14px; background: #1d1f24; border-bottom: 1px solid #333; }}
+  button {{ padding: 6px 12px; border-radius: 6px; border: 1px solid #555; background: #2c313a; color: #eee; cursor: pointer; }}
+  button:hover {{ background: #3b4252; }}
+  #status {{ margin-left: auto; font-size: 13px; color: #bbb; }}
+  #stage {{ padding: 12px; display: flex; justify-content: center; }}
+  img {{ max-width: 100%; height: auto; border: 1px solid #333; background: #000; }}
+</style>
+</head>
+<body>
+<header>
+  <strong>{safe_id}</strong>
+  <button id="pause">Pause (handoff)</button>
+  <button id="resume">Resume</button>
+  <span id="status">Loading…</span>
+</header>
+<div id="stage"><img id="screen" alt="Live screen for {safe_id}"></div>
+<script>
+const sessionId = encodeURIComponent({js_id});
+const statusEl = document.getElementById('status');
+const imgEl = document.getElementById('screen');
+let token = localStorage.getItem('arc_token') || '';
+function headers() {{
+  return token ? {{ Authorization: 'Bearer ' + token }} : {{}};
+}}
+async function refresh() {{
+  try {{
+    const [hRes, sRes] = await Promise.all([
+      fetch(`/api/sessions/${{sessionId}}/handoff`, {{ headers: headers() }}),
+      fetch(`/api/sessions/${{sessionId}}/screenshot`, {{ headers: headers() }}),
+    ]);
+    if (hRes.ok) {{
+      const h = await hRes.json();
+      statusEl.textContent = h.paused ? `Paused (${{h.reason || 'human handoff'}})` : 'Agent active';
+    }}
+    if (sRes.ok) {{
+      const blob = await sRes.blob();
+      const prev = imgEl.dataset.url;
+      const next = URL.createObjectURL(blob);
+      imgEl.src = next;
+      imgEl.dataset.url = next;
+      if (prev) URL.revokeObjectURL(prev);
+    }}
+  }} catch (e) {{
+    statusEl.textContent = String(e);
+  }}
+}}
+document.getElementById('pause').onclick = async () => {{
+  const reason = prompt('Reason for human handoff (optional):') || '';
+  await fetch(`/api/sessions/${{sessionId}}/handoff`, {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/json', ...headers() }},
+    body: JSON.stringify({{ reason }}),
+  }});
+  refresh();
+}};
+document.getElementById('resume').onclick = async () => {{
+  await fetch(`/api/sessions/${{sessionId}}/handoff`, {{ method: 'DELETE', headers: headers() }});
+  refresh();
+}};
+refresh();
+setInterval(refresh, 1500);
+</script>
+</body>
+</html>"#
+    );
+    Ok(([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response())
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

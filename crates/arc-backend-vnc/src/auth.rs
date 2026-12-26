@@ -19,6 +19,8 @@ pub enum SecurityType {
     Ard = 30,
     Rsa = 33,
     Srp = 36,
+    Ra2 = 129,
+    Ra2ne = 130,
 }
 
 impl SecurityType {
@@ -29,6 +31,8 @@ impl SecurityType {
             30 => Some(SecurityType::Ard),
             33 => Some(SecurityType::Rsa),
             36 => Some(SecurityType::Srp),
+            129 => Some(SecurityType::Ra2),
+            130 => Some(SecurityType::Ra2ne),
             _ => None,
         }
     }
@@ -40,6 +44,8 @@ impl SecurityType {
             SecurityType::Ard => "Apple Remote Desktop authentication",
             SecurityType::Rsa => "Apple RSA authentication",
             SecurityType::Srp => "Apple SRP authentication",
+            SecurityType::Ra2 => "RealVNC RSA-AES (RA2)",
+            SecurityType::Ra2ne => "RealVNC RSA-AES (RA2ne)",
         }
     }
 }
@@ -59,6 +65,10 @@ pub enum SecurityPreference {
     Rsa,
     /// Apple's SRP login (security type 36).
     Srp,
+    /// RealVNC RSA-AES encrypted session (security type 129).
+    Ra2,
+    /// RealVNC RSA-AES unencrypted session (security type 130).
+    Ra2ne,
 }
 
 impl SecurityPreference {
@@ -70,8 +80,10 @@ impl SecurityPreference {
             "ard" | "dh" | "mac" | "username" => Ok(SecurityPreference::Ard),
             "rsa" => Ok(SecurityPreference::Rsa),
             "srp" => Ok(SecurityPreference::Srp),
+            "ra2" | "aes" | "rsa-aes" => Ok(SecurityPreference::Ra2),
+            "ra2ne" => Ok(SecurityPreference::Ra2ne),
             other => Err(Error::InvalidArgument(format!(
-                "unknown vnc security {other:?} (auto, none, vnc, ard, rsa or srp)"
+                "unknown vnc security {other:?} (auto, none, vnc, ard, rsa, srp, ra2 or ra2ne)"
             ))),
         }
     }
@@ -81,18 +93,24 @@ impl SecurityPreference {
             (SecurityPreference::Auto, true) => &[
                 SecurityType::Rsa,
                 SecurityType::Srp,
+                SecurityType::Ra2,
                 SecurityType::Ard,
                 SecurityType::VncAuth,
                 SecurityType::None,
             ],
-            (SecurityPreference::Auto, false) => {
-                &[SecurityType::VncAuth, SecurityType::Ard, SecurityType::None]
-            }
+            (SecurityPreference::Auto, false) => &[
+                SecurityType::Ra2,
+                SecurityType::VncAuth,
+                SecurityType::Ard,
+                SecurityType::None,
+            ],
             (SecurityPreference::None, _) => &[SecurityType::None],
             (SecurityPreference::VncAuth, _) => &[SecurityType::VncAuth],
             (SecurityPreference::Ard, _) => &[SecurityType::Ard],
             (SecurityPreference::Rsa, _) => &[SecurityType::Rsa],
             (SecurityPreference::Srp, _) => &[SecurityType::Srp],
+            (SecurityPreference::Ra2, _) => &[SecurityType::Ra2],
+            (SecurityPreference::Ra2ne, _) => &[SecurityType::Ra2ne],
         }
     }
 
@@ -104,6 +122,8 @@ impl SecurityPreference {
             SecurityPreference::Ard => "ard",
             SecurityPreference::Rsa => "rsa",
             SecurityPreference::Srp => "srp",
+            SecurityPreference::Ra2 => "ra2",
+            SecurityPreference::Ra2ne => "ra2ne",
         }
     }
 }
@@ -438,6 +458,12 @@ where
                 crate::apple::rsa_login(reader, writer, username, password, srp_offered, rsa_pin)
                     .await?;
         }
+        SecurityType::Ra2 | SecurityType::Ra2ne => {
+            let encrypted_session = chosen == SecurityType::Ra2;
+            let (_rx, _tx) =
+                crate::ra2::ra2_handshake(reader, writer, encrypted_session, username, password)
+                    .await?;
+        }
         SecurityType::Srp => {
             let (username, password) = account(username, password)?;
             wrap_key = crate::apple::srp_login(reader, writer, username, password).await?;
@@ -572,15 +598,16 @@ mod tests {
         );
         let error = SecurityPreference::parse("tls").unwrap_err().to_string();
         assert!(
-            error.contains("(auto, none, vnc, ard, rsa or srp)"),
+            error.contains("(auto, none, vnc, ard, rsa, srp, ra2 or ra2ne)"),
             "{error}"
         );
-        // With an account, Screen Sharing's order: the RSA envelope, SRP, Diffie-Hellman.
+        // With an account, Screen Sharing's order: the RSA envelope, SRP, RA2, Diffie-Hellman.
         assert_eq!(
             SecurityPreference::Auto.order(true),
             [
                 SecurityType::Rsa,
                 SecurityType::Srp,
+                SecurityType::Ra2,
                 SecurityType::Ard,
                 SecurityType::VncAuth,
                 SecurityType::None
@@ -588,7 +615,12 @@ mod tests {
         );
         assert_eq!(
             SecurityPreference::Auto.order(false),
-            [SecurityType::VncAuth, SecurityType::Ard, SecurityType::None]
+            [
+                SecurityType::Ra2,
+                SecurityType::VncAuth,
+                SecurityType::Ard,
+                SecurityType::None
+            ]
         );
     }
 

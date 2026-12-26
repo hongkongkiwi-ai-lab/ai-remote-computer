@@ -15,7 +15,13 @@ use arc_store::DeviceSummary;
 use base64::Engine;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::model::{
+    CallToolResult, ContentBlock, Implementation, ListResourceTemplatesResult, ListResourcesResult,
+    PaginatedRequestParams, ProgressNotificationParam, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
+    ServerCapabilities, ServerConfig,
+};
+use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -23,7 +29,7 @@ use serde_json::{Value, json};
 
 use crate::app::{
     Agent, App, ChangeReport, Expectation, ExpectationReport, FileAction, FileReport, FileRequest,
-    ScreenDigest, TerminalJobReport, TextMatch, TextMatches,
+    HandoffState, ScreenDigest, TerminalJobReport, TextMatch, TextMatches,
 };
 
 /// A repeated command that had no effect this many times is flagged.
@@ -780,6 +786,7 @@ impl ArcMcp {
                 let handle = self
                     .app
                     .check_session(&self.agent, &args.id, Capability::Input)?;
+                self.app.check_not_paused(&self.agent, &args.id)?;
                 if let Some(expect) = &args.expect {
                     self.app
                         .validate_expectation(&self.agent, &args.id, expect)?;
@@ -869,6 +876,7 @@ impl ArcMcp {
                     let text = match args.action {
                         ClipboardAction::Get => handle.clipboard(ClipboardOp::Get).await?,
                         ClipboardAction::Set => {
+                            self.app.check_not_paused(&self.agent, &args.id)?;
                             let text =
                                 args.text.filter(|text| !text.is_empty()).ok_or_else(|| {
                                     Error::InvalidArgument(
@@ -1000,6 +1008,7 @@ impl ArcMcp {
                     let handle =
                         self.app
                             .check_session(&self.agent, &args.id, Capability::Input)?;
+                    self.app.check_not_paused(&self.agent, &args.id)?;
                     if let Some(expect) = &args.expect {
                         self.app
                             .validate_expectation(&self.agent, &args.id, expect)?;
@@ -1198,6 +1207,7 @@ impl ArcMcp {
     )]
     async fn terminal(
         &self,
+        context: RequestContext<RoleServer>,
         Parameters(args): Parameters<TerminalArgs>,
     ) -> Result<Json<TerminalReport>, McpError> {
         let started = Instant::now();
@@ -1212,6 +1222,7 @@ impl ArcMcp {
                 async {
                     self.app
                         .check_terminal(&self.agent, &args.id, &args.command)?;
+                    self.app.check_not_paused(&self.agent, &args.id)?;
                     let target = self.app.target(&args.id);
                     self.app
                         .approve(
@@ -1223,6 +1234,7 @@ impl ArcMcp {
                             &json!({ "command": args.command }),
                         )
                         .await?;
+                    notify_progress(&context, 0.0, Some(1.0), Some("starting command")).await;
                     let output = self
                         .app
                         .terminal(
@@ -1239,6 +1251,7 @@ impl ArcMcp {
                                 .min(1 << 20),
                         )
                         .await?;
+                    notify_progress(&context, 1.0, Some(1.0), Some("command complete")).await;
                     Ok(TerminalReport {
                         command: output.command,
                         exit_code: output.exit_code,
@@ -1267,6 +1280,7 @@ impl ArcMcp {
     )]
     async fn file_transfer(
         &self,
+        context: RequestContext<RoleServer>,
         Parameters(args): Parameters<FileTransferArgs>,
     ) -> Result<Json<TransferReport>, McpError> {
         let started = Instant::now();
@@ -1281,6 +1295,7 @@ impl ArcMcp {
                 async {
                     self.app
                         .check_file(&self.agent, &args.id, &args.remote)?;
+                    self.app.check_not_paused(&self.agent, &args.id)?;
                     let direction = match args.direction {
                         TransferDirection::Upload => Direction::Upload,
                         TransferDirection::Download => Direction::Download,
@@ -1299,6 +1314,7 @@ impl ArcMcp {
                             &json!({ "direction": args.direction, "local": args.local, "remote": args.remote }),
                         )
                         .await?;
+                    notify_progress(&context, 0.0, Some(1.0), Some("starting file transfer")).await;
                     let transfer = self
                         .app
                         .file_transfer(
@@ -1309,6 +1325,7 @@ impl ArcMcp {
                             &args.remote,
                         )
                         .await?;
+                    notify_progress(&context, 1.0, Some(1.0), Some("file transfer complete")).await;
                     Ok(TransferReport {
                         direction: args.direction,
                         local: transfer.local.display().to_string(),
@@ -1348,6 +1365,7 @@ impl ArcMcp {
                 async {
                     self.app
                         .check_terminal(&self.agent, &args.id, &args.command)?;
+                    self.app.check_not_paused(&self.agent, &args.id)?;
                     let timeout = args.timeout_s.unwrap_or(3600.0).clamp(1.0, MAX_JOB_SECONDS);
                     let max_bytes = args
                         .max_output_bytes
@@ -1471,6 +1489,7 @@ impl ArcMcp {
                         }
                     }
                     if args.action.is_mutating() {
+                        self.app.check_not_paused(&self.agent, &args.id)?;
                         let target = self.app.target(&args.id);
                         let mut summary = format!("{} {path}", args.action.label());
                         if let Some(to) = args.to.as_deref().filter(|to| !to.is_empty()) {
@@ -1572,6 +1591,75 @@ impl ArcMcp {
     }
 
     #[tool(
+        name = "handoff_status",
+        description = "Check whether a session is currently paused for human handoff.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn handoff_status(
+        &self,
+        Parameters(args): Parameters<SessionArgs>,
+    ) -> Result<Json<HandoffState>, McpError> {
+        let started = Instant::now();
+        let result = self
+            .app
+            .handoff_status(&self.agent, &args.id)
+            .map(Json)
+            .map_err(mcp_error);
+        self.typed("handoff_status", &args.id, started, result)
+            .await
+    }
+
+    #[tool(
+        name = "request_handoff",
+        description = "Pause agent input, terminal, and file-mutation actions on a session so a human operator can take over safely via live view.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn request_handoff(
+        &self,
+        Parameters(args): Parameters<HandoffRequestArgs>,
+    ) -> Result<Json<HandoffState>, McpError> {
+        let started = Instant::now();
+        let result = self
+            .app
+            .request_handoff(&self.agent, &args.id, args.reason)
+            .map(Json)
+            .map_err(mcp_error);
+        self.typed("request_handoff", &args.id, started, result)
+            .await
+    }
+
+    #[tool(
+        name = "resume_handoff",
+        description = "Clear a human handoff pause so the agent can resume acting on the session.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn resume_handoff(
+        &self,
+        Parameters(args): Parameters<SessionArgs>,
+    ) -> Result<Json<HandoffState>, McpError> {
+        let started = Instant::now();
+        let result = self
+            .app
+            .resume_handoff(&self.agent, &args.id)
+            .map(Json)
+            .map_err(mcp_error);
+        self.typed("resume_handoff", &args.id, started, result)
+            .await
+    }
+
+    #[tool(
         name = "close_all_sessions",
         description = "Close every session this agent opened.",
         annotations(
@@ -1587,6 +1675,36 @@ impl ArcMcp {
     }
 }
 
+/// Arguments for `request_handoff`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct HandoffRequestArgs {
+    /// Session id returned by `connect`.
+    pub id: String,
+    /// Optional reason why control is being handed to a human operator.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Sends an MCP progress notification when the client supplied a progress token.
+async fn notify_progress(
+    context: &RequestContext<RoleServer>,
+    progress: f64,
+    total: Option<f64>,
+    message: Option<&str>,
+) {
+    let Some(token) = context.meta.get_progress_token() else {
+        return;
+    };
+    let mut param = ProgressNotificationParam::new(token, progress);
+    if let Some(total) = total {
+        param = param.with_total(total);
+    }
+    if let Some(message) = message {
+        param = param.with_message(message);
+    }
+    let _ = context.peer.notify_progress(param).await;
+}
+
 /// Draws the numbered markers for OCR matches onto a copy of the frame.
 fn marked_pixels(
     frame: &arc_core::Frame,
@@ -1598,10 +1716,178 @@ fn marked_pixels(
     Ok(Arc::from(pixels))
 }
 
-#[tool_handler(
-    name = "ai-remote-computer",
-    version = "0.6.0",
-    instructions = "Remote desktop control for AI agents. Typical flow: list_devices, connect (returns a session id), screenshot, input (click, type, hotkey), wait_for_screen_change, screenshot again, close_session. find_text, click_text and wait_for_text read the screen with OCR and address text by its display coordinates; screenshot can mark every occurrence of a text with numbered markers. Coordinates for input are pixels of the remote display unless coord_space is image, which refers to the last screenshot returned to this session. Sessions stay connected between calls; close them when done. terminal and file_transfer use the device's SSH companion when it has one.",
-    router = self.tool_router
-)]
-impl ServerHandler for ArcMcp {}
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for ArcMcp {
+    fn get_info(&self) -> ServerConfig {
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        ServerConfig::new(capabilities)
+            .with_server_info(Implementation::new(
+                "ai-remote-computer",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(
+                "Remote desktop control for AI agents. Typical flow: list_devices, connect (returns a session id), screenshot, input (click, type, hotkey), wait_for_screen_change, screenshot again, close_session. find_text, click_text and wait_for_text read the screen with OCR and address text by its display coordinates; screenshot can mark every occurrence of a text with numbered markers. Coordinates for input are pixels of the remote display unless coord_space is image, which refers to the last screenshot returned to this session. Sessions stay connected between calls; close them when done. terminal and file_transfer use the device's SSH companion when it has one. Resources expose arc://devices, arc://sessions, and per-session arc://sessions/{id}/status, /screenshot, /history, and /handoff.",
+            )
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let mut resources = vec![
+            Resource::new("arc://devices", "devices")
+                .with_title("Configured devices")
+                .with_mime_type("application/json"),
+            Resource::new("arc://sessions", "sessions")
+                .with_title("Active sessions")
+                .with_mime_type("application/json"),
+        ];
+        for session in self.app.sessions_of(&self.agent) {
+            let id = &session.id;
+            resources.push(
+                Resource::new(
+                    format!("arc://sessions/{id}/status"),
+                    format!("{id}-status"),
+                )
+                .with_title(format!("Session {id} status"))
+                .with_mime_type("application/json"),
+            );
+            resources.push(
+                Resource::new(
+                    format!("arc://sessions/{id}/screenshot"),
+                    format!("{id}-screenshot"),
+                )
+                .with_title(format!("Session {id} screenshot"))
+                .with_mime_type("image/png"),
+            );
+            resources.push(
+                Resource::new(
+                    format!("arc://sessions/{id}/history"),
+                    format!("{id}-history"),
+                )
+                .with_title(format!("Session {id} history"))
+                .with_mime_type("application/json"),
+            );
+            resources.push(
+                Resource::new(
+                    format!("arc://sessions/{id}/handoff"),
+                    format!("{id}-handoff"),
+                )
+                .with_title(format!("Session {id} handoff state"))
+                .with_mime_type("application/json"),
+            );
+        }
+        Ok(ListResourcesResult::with_all_items(resources))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        let templates = vec![
+            ResourceTemplate::new("arc://sessions/{id}/status", "session-status")
+                .with_title("Session status")
+                .with_mime_type("application/json"),
+            ResourceTemplate::new("arc://sessions/{id}/screenshot", "session-screenshot")
+                .with_title("Session screenshot")
+                .with_mime_type("image/png"),
+            ResourceTemplate::new("arc://sessions/{id}/history", "session-history")
+                .with_title("Session history")
+                .with_mime_type("application/json"),
+            ResourceTemplate::new("arc://sessions/{id}/handoff", "session-handoff")
+                .with_title("Session handoff state")
+                .with_mime_type("application/json"),
+        ];
+        Ok(ListResourceTemplatesResult::with_all_items(templates))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        let uri = request.uri.as_str();
+        let contents = if uri == "arc://devices" {
+            let devices = self.app.visible_devices(&self.agent);
+            let text = serde_json::to_string_pretty(&devices)
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            ResourceContents::text(text, uri).with_mime_type("application/json")
+        } else if uri == "arc://sessions" {
+            let sessions = self.app.sessions_of(&self.agent);
+            let text = serde_json::to_string_pretty(&sessions)
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            ResourceContents::text(text, uri).with_mime_type("application/json")
+        } else if let Some(rest) = uri.strip_prefix("arc://sessions/") {
+            let (id, kind) = rest.split_once('/').ok_or_else(|| {
+                McpError::resource_not_found(format!("unknown resource {uri}"), None)
+            })?;
+            match kind {
+                "status" => {
+                    let handle = self
+                        .app
+                        .check_session(&self.agent, id, Capability::Displays)
+                        .map_err(mcp_error)?;
+                    let text = serde_json::to_string_pretty(&handle.summary())
+                        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    ResourceContents::text(text, uri).with_mime_type("application/json")
+                }
+                "screenshot" => {
+                    let handle = self
+                        .app
+                        .check_session(&self.agent, id, Capability::Screenshot)
+                        .map_err(mcp_error)?;
+                    let capture = handle
+                        .screenshot(&ScreenshotOptions::default())
+                        .await
+                        .map_err(mcp_error)?;
+                    let Capture::Image(image) = capture else {
+                        return Err(McpError::internal_error(
+                            "unexpected unchanged screenshot",
+                            None,
+                        ));
+                    };
+                    let data = base64::engine::general_purpose::STANDARD.encode(&image.data);
+                    ResourceContents::blob(data, uri).with_mime_type(image.mime)
+                }
+                "history" => {
+                    let handle = self
+                        .app
+                        .check_session(&self.agent, id, Capability::Displays)
+                        .map_err(mcp_error)?;
+                    let history = handle.history();
+                    let text = serde_json::to_string_pretty(&history)
+                        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    ResourceContents::text(text, uri).with_mime_type("application/json")
+                }
+                "handoff" => {
+                    let state = self
+                        .app
+                        .handoff_status(&self.agent, id)
+                        .map_err(mcp_error)?;
+                    let text = serde_json::to_string_pretty(&state)
+                        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    ResourceContents::text(text, uri).with_mime_type("application/json")
+                }
+                _ => {
+                    return Err(McpError::resource_not_found(
+                        format!("unknown resource {uri}"),
+                        None,
+                    ));
+                }
+            }
+        } else {
+            return Err(McpError::resource_not_found(
+                format!("unknown resource {uri}"),
+                None,
+            ));
+        };
+        Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
+            vec![contents],
+        )))
+    }
+}
