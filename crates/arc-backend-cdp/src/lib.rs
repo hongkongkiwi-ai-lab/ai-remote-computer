@@ -5,6 +5,9 @@
 //! `Page.captureScreenshot`, `Runtime.evaluate`, `Accessibility.getFullAXTree`, and
 //! `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent`.
 
+pub mod backend;
+pub use backend::{CdpBackend, CdpFactory};
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;

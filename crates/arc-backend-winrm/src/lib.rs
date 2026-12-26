@@ -4,6 +4,9 @@
 //! `Shell` Create, `Command`, `Receive`, and `Delete` operations (RFC / MS-WSMV),
 //! executing commands over Basic authentication (intended for HTTPS / port 5986).
 
+pub mod backend;
+pub use backend::{WinrmBackend, WinrmFactory};
+
 use arc_core::error::{Error, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};

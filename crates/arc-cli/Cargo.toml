@@ -16,8 +16,11 @@ path = "src/main.rs"
 [dependencies]
 arc-backend-rdp.workspace = true
 arc-backend-android.workspace = true
+arc-backend-cdp.workspace = true
+arc-backend-console.workspace = true
 arc-backend-rustdesk.workspace = true
 arc-backend-vnc.workspace = true
+arc-backend-winrm.workspace = true
 arc-core.workspace = true
 arc-ocr.workspace = true
 arc-policy.workspace = true
