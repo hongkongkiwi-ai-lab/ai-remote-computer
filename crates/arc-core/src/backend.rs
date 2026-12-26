@@ -44,6 +44,20 @@ pub enum ClipboardOp {
     Set { text: String },
 }
 
+/// Output from a backend-native command execution (e.g. WinRM) when no SSH companion is used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BackendCommandOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
 /// Everything a backend needs to reach one remote display.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Endpoint {
@@ -162,6 +176,19 @@ pub trait SessionBackend: Send + Sync {
     async fn input(&self, events: &[InputEvent]) -> Result<()>;
 
     async fn clipboard(&self, op: ClipboardOp) -> Result<Option<String>>;
+
+    /// Runs one command directly on the backend (e.g. WinRM) when no SSH companion is attached.
+    async fn terminal(
+        &self,
+        _command: &str,
+        _timeout: Duration,
+        _max_output_bytes: usize,
+    ) -> Result<BackendCommandOutput> {
+        Err(Error::Unsupported(
+            "terminal",
+            "this backend does not provide native command execution".into(),
+        ))
+    }
 
     /// Releases every key and button this backend pressed, then closes the connection.
     async fn disconnect(&self);

@@ -1062,6 +1062,19 @@ impl SessionHandle {
         self.backend.displays().await
     }
 
+    /// Runs one command directly on the backend (e.g. WinRM).
+    pub async fn terminal(
+        &self,
+        command: &str,
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> Result<crate::backend::BackendCommandOutput> {
+        self.require_connected()?;
+        self.backend
+            .terminal(command, timeout, max_output_bytes)
+            .await
+    }
+
     fn not_connected(&self) -> Error {
         Error::NotConnected(self.state().label().to_string())
     }

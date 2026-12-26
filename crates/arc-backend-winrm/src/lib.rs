@@ -248,6 +248,29 @@ pub fn parse_receive_response(xml: &str) -> Result<WinrmOutput> {
     })
 }
 
+/// Truncates `text` to at most `max_bytes` UTF-8 bytes on a char boundary.
+fn truncate_utf8(text: String, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_string(), true)
+}
+
+/// Result of running a WinRM command with timeout and output limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WinrmLimitedOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+}
+
 /// Blocking WinRM SOAP client using `ureq`.
 pub struct WinrmClient {
     config: WinrmConfig,
@@ -258,12 +281,24 @@ impl WinrmClient {
         Self { config }
     }
 
-    fn post_soap(&self, body: &str) -> Result<String> {
-        let mut resp = ureq::post(&self.config.endpoint)
-            .header("Content-Type", "application/soap+xml;charset=UTF-8")
-            .header("Authorization", &self.config.auth_header())
-            .send(body)
-            .map_err(|e| Error::Backend(format!("winrm request failed: {e}")))?;
+    fn post_soap(&self, body: &str, timeout: Option<std::time::Duration>) -> Result<String> {
+        let mut resp = if let Some(timeout) = timeout {
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .timeout_global(Some(timeout))
+                .build()
+                .into();
+            agent
+                .post(&self.config.endpoint)
+                .header("Content-Type", "application/soap+xml;charset=UTF-8")
+                .header("Authorization", &self.config.auth_header())
+                .send(body)
+        } else {
+            ureq::post(&self.config.endpoint)
+                .header("Content-Type", "application/soap+xml;charset=UTF-8")
+                .header("Authorization", &self.config.auth_header())
+                .send(body)
+        }
+        .map_err(|e| Error::Backend(format!("winrm request failed: {e}")))?;
         resp.body_mut()
             .read_to_string()
             .map_err(|e| Error::Protocol(format!("winrm response read failed: {e}")))
@@ -271,23 +306,66 @@ impl WinrmClient {
 
     /// Opens a shell, runs one command, collects stdout/stderr/exit code, and closes the shell.
     pub fn run_command(&self, command: &str) -> Result<WinrmOutput> {
+        let timeout = std::time::Duration::from_secs(self.config.timeout_secs.max(1));
+        self.run_command_with_timeout(command, timeout)
+    }
+
+    fn run_command_with_timeout(
+        &self,
+        command: &str,
+        timeout: std::time::Duration,
+    ) -> Result<WinrmOutput> {
         let create_xml = build_create_shell(&self.config.endpoint, "arc-create-1");
-        let create_resp = self.post_soap(&create_xml)?;
+        let create_resp = self.post_soap(&create_xml, Some(timeout))?;
         let shell_id = extract_tag_text(&create_resp, "ShellId")
             .ok_or_else(|| Error::Protocol("winrm Create response missing ShellId".into()))?;
 
         let cmd_xml = build_command(&self.config.endpoint, "arc-cmd-1", &shell_id, command);
-        let cmd_resp = self.post_soap(&cmd_xml)?;
+        let cmd_resp = self.post_soap(&cmd_xml, Some(timeout))?;
         let command_id = extract_tag_text(&cmd_resp, "CommandId")
             .ok_or_else(|| Error::Protocol("winrm Command response missing CommandId".into()))?;
 
         let recv_xml = build_receive(&self.config.endpoint, "arc-recv-1", &shell_id, &command_id);
-        let recv_resp = self.post_soap(&recv_xml)?;
+        let recv_resp = self.post_soap(&recv_xml, Some(timeout))?;
         let output = parse_receive_response(&recv_resp);
 
         let delete_xml = build_delete_shell(&self.config.endpoint, "arc-del-1", &shell_id);
-        let _ = self.post_soap(&delete_xml);
+        let _ = self.post_soap(&delete_xml, Some(std::time::Duration::from_secs(5)));
         output
+    }
+
+    /// Runs a command with a wall-clock timeout and per-stream UTF-8 byte cap.
+    pub fn run_command_with_limits(
+        &self,
+        command: &str,
+        timeout: std::time::Duration,
+        max_output_bytes: usize,
+    ) -> Result<WinrmLimitedOutput> {
+        let started = std::time::Instant::now();
+        let output = match self.run_command_with_timeout(command, timeout) {
+            Ok(out) => out,
+            Err(Error::Backend(msg)) if msg.to_ascii_lowercase().contains("timeout") => {
+                return Ok(WinrmLimitedOutput {
+                    stdout: String::new(),
+                    stderr: msg,
+                    exit_code: -1,
+                    truncated: false,
+                    timed_out: true,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        let (stdout, out_trunc) = truncate_utf8(output.stdout, max_output_bytes);
+        let (stderr, err_trunc) = truncate_utf8(output.stderr, max_output_bytes);
+        Ok(WinrmLimitedOutput {
+            stdout,
+            stderr,
+            exit_code: output.exit_code,
+            truncated: out_trunc || err_trunc,
+            timed_out: false,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
     }
 }
 
@@ -327,5 +405,16 @@ mod tests {
     fn extract_tag_text_finds_namespaced_elements() {
         let xml = r#"<rsp:Shell><rsp:ShellId>ABC-123</rsp:ShellId></rsp:Shell>"#;
         assert_eq!(extract_tag_text(xml, "ShellId").as_deref(), Some("ABC-123"));
+    }
+
+    #[test]
+    fn truncate_utf8_respects_char_boundaries() {
+        let (out, trunc) = truncate_utf8("héllo".into(), 2);
+        assert_eq!(out, "h");
+        assert!(trunc);
+
+        let (out, trunc) = truncate_utf8("abc".into(), 10);
+        assert_eq!(out, "abc");
+        assert!(!trunc);
     }
 }

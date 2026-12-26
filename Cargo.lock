@@ -203,9 +203,13 @@ dependencies = [
  "arc-backend-vnc",
  "arc-core",
  "async-trait",
+ "base64 0.23.1",
+ "futures-util",
+ "image",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "ureq",
 ]
 

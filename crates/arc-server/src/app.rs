@@ -949,7 +949,8 @@ impl App {
             })
     }
 
-    /// Runs one command on the device over SSH.
+    /// Runs one command on the device over SSH, or directly on the backend
+    /// (e.g. WinRM) when the backend reports native `terminal` capability.
     pub async fn terminal(
         &self,
         agent: &Agent,
@@ -959,8 +960,30 @@ impl App {
         max_output_bytes: usize,
     ) -> Result<CommandOutput> {
         self.check_terminal(agent, id, command)?;
-        let (_, companion) = self.ssh(agent, id, Capability::Terminal)?;
-        companion.ssh.run(command, timeout, max_output_bytes).await
+        let handle = self.check_session(agent, id, Capability::Terminal)?;
+        let companion = self
+            .lock_meta()?
+            .get(id)
+            .and_then(|meta| meta.companion.clone());
+        if let Some(companion) = companion {
+            return companion.ssh.run(command, timeout, max_output_bytes).await;
+        }
+        if handle.backend().capabilities().terminal {
+            let out = handle.terminal(command, timeout, max_output_bytes).await?;
+            return Ok(CommandOutput {
+                command: command.to_owned(),
+                exit_code: Some(out.exit_code),
+                stdout: out.stdout,
+                stderr: out.stderr,
+                truncated: out.truncated,
+                timed_out: out.timed_out,
+                duration_ms: out.duration_ms,
+            });
+        }
+        Err(Error::Unsupported(
+            "ssh",
+            format!("device {} has no `ssh` option", self.target(id)),
+        ))
     }
 
     /// Starts one background command on the device over SSH and keeps a handle
@@ -2134,6 +2157,114 @@ mod tests {
             let err = app.connect(&agent, None, Some(ad_hoc)).await.err().unwrap();
             assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
         }
+    }
+
+    #[tokio::test]
+    async fn terminal_uses_native_backend_without_ssh() {
+        use arc_core::backend::{
+            BackendCapabilities, BackendCommandOutput, BackendFactory, ClipboardOp, DisplayInfo,
+            SessionBackend,
+        };
+        use arc_core::frame::Frame;
+        use arc_core::input::InputEvent;
+        use async_trait::async_trait;
+
+        struct NativeTermBackend;
+        #[async_trait]
+        impl SessionBackend for NativeTermBackend {
+            fn protocol(&self) -> Protocol {
+                Protocol::Winrm
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                BackendCapabilities {
+                    terminal: true,
+                    ..BackendCapabilities::default()
+                }
+            }
+            fn describe(&self) -> String {
+                "native-term".into()
+            }
+            async fn connect(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn wait_until_closed(&self) {
+                std::future::pending::<()>().await;
+            }
+            fn last_error(&self) -> Option<Error> {
+                None
+            }
+            fn frame(&self) -> Option<Frame> {
+                None
+            }
+            async fn frame_after(&self, _after: u64, _timeout: Duration) -> Result<Option<Frame>> {
+                Ok(None)
+            }
+            async fn refresh(&self, _timeout: Duration) -> Result<Frame> {
+                Err(Error::Unsupported("winrm", "no display".into()))
+            }
+            async fn displays(&self) -> Result<Vec<DisplayInfo>> {
+                Err(Error::Unsupported("winrm", "no display".into()))
+            }
+            async fn input(&self, _events: &[InputEvent]) -> Result<()> {
+                Err(Error::Unsupported("winrm", "no display".into()))
+            }
+            async fn clipboard(&self, _op: ClipboardOp) -> Result<Option<String>> {
+                Err(Error::Unsupported("winrm", "no display".into()))
+            }
+            async fn terminal(
+                &self,
+                command: &str,
+                _timeout: Duration,
+                _max_output_bytes: usize,
+            ) -> Result<BackendCommandOutput> {
+                Ok(BackendCommandOutput {
+                    stdout: format!("ran:{command}"),
+                    stderr: String::new(),
+                    exit_code: 0,
+                    truncated: false,
+                    timed_out: false,
+                    duration_ms: 1,
+                })
+            }
+            async fn disconnect(&self) {}
+        }
+
+        struct NativeTermFactory;
+        #[async_trait]
+        impl BackendFactory for NativeTermFactory {
+            fn protocol(&self) -> Protocol {
+                Protocol::Winrm
+            }
+            async fn create(&self, _ep: &Endpoint) -> Result<Arc<dyn SessionBackend>> {
+                Ok(Arc::new(NativeTermBackend))
+            }
+        }
+
+        let mut backends = arc_core::backend::BackendRegistry::new();
+        backends.register(Arc::new(NativeTermFactory), &[]);
+        let dir = tempfile::tempdir().unwrap();
+        let devices =
+            DeviceStore::open(dir.path().join("devices.db"), &MasterKey::random().unwrap())
+                .unwrap();
+        let sessions = SessionManager::new(Arc::new(backends));
+        let app = App::new(
+            Arc::new(sessions),
+            Arc::new(devices),
+            Arc::new(Policy::default()),
+        )
+        .with_files_dir(dir.path())
+        .with_recordings_dir(dir.path());
+        let agent = Agent::new("a");
+        let mut ep = Endpoint::new(Protocol::Winrm, "win.example");
+        ep.username = Some("admin".into());
+        ep.password = Some(arc_core::SecretString::new("secret"));
+        let session = app.connect(&agent, None, Some(ep)).await.unwrap();
+        let out = app
+            .terminal(&agent, &session.id, "whoami", Duration::from_secs(5), 1024)
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "ran:whoami");
+        assert_eq!(out.exit_code, Some(0));
     }
 
     #[tokio::test]

@@ -61,22 +61,19 @@ fn char_keysym(c: char) -> u32 {
     }
 }
 
+/// Maps a [`Key`] to its X11 keysym, if any.
+pub fn keysym(key: Key) -> Option<u32> {
+    named(key).or_else(|| key.as_char().map(char_keysym))
+}
+
 /// The key press events for `key`.
 pub(crate) fn press(key: Key) -> Vec<(bool, u32)> {
-    match (named(key), key.as_char()) {
-        (Some(keysym), _) => vec![(true, keysym)],
-        (None, Some(c)) => vec![(true, char_keysym(c))],
-        (None, None) => Vec::new(),
-    }
+    keysym(key).into_iter().map(|ks| (true, ks)).collect()
 }
 
 /// The key release events matching [`press`].
 pub(crate) fn release(key: Key) -> Vec<(bool, u32)> {
-    match (named(key), key.as_char()) {
-        (Some(keysym), _) => vec![(false, keysym)],
-        (None, Some(c)) => vec![(false, char_keysym(c))],
-        (None, None) => Vec::new(),
-    }
+    keysym(key).into_iter().map(|ks| (false, ks)).collect()
 }
 
 #[cfg(test)]
