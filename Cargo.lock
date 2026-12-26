@@ -188,6 +188,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "futures-util",
+ "image",
  "serde",
  "serde_json",
  "tokio",
@@ -199,9 +200,12 @@ dependencies = [
 name = "arc-backend-console"
 version = "0.6.0"
 dependencies = [
+ "arc-backend-vnc",
  "arc-core",
+ "async-trait",
  "serde",
  "serde_json",
+ "tokio",
  "ureq",
 ]
 
@@ -272,8 +276,10 @@ name = "arc-backend-winrm"
 version = "0.6.0"
 dependencies = [
  "arc-core",
+ "async-trait",
  "base64 0.23.1",
  "serde",
+ "tokio",
  "ureq",
 ]
 
@@ -282,9 +288,12 @@ name = "arc-cli"
 version = "0.6.0"
 dependencies = [
  "arc-backend-android",
+ "arc-backend-cdp",
+ "arc-backend-console",
  "arc-backend-rdp",
  "arc-backend-rustdesk",
  "arc-backend-vnc",
+ "arc-backend-winrm",
  "arc-core",
  "arc-ocr",
  "arc-policy",

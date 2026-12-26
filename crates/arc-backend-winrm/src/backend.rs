@@ -1,0 +1,169 @@
+//! [`SessionBackend`] adapter for WinRM (WS-Man HTTP/HTTPS SOAP shell).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_core::Protocol;
+use arc_core::backend::{
+    BackendCapabilities, BackendFactory, ClipboardOp, DisplayInfo, Endpoint, SessionBackend,
+};
+use arc_core::error::{Error, Result};
+use arc_core::frame::Frame;
+use arc_core::input::InputEvent;
+use async_trait::async_trait;
+use tokio::sync::watch;
+
+use crate::{WinrmClient, WinrmConfig};
+
+fn no_display() -> Error {
+    Error::Unsupported(
+        "winrm",
+        "a WinRM device has terminal access, not a remote display".into(),
+    )
+}
+
+/// WinRM shell session backend.
+pub struct WinrmBackend {
+    config: WinrmConfig,
+    label: String,
+    closed_tx: watch::Sender<Option<Error>>,
+}
+
+impl WinrmBackend {
+    pub fn new(endpoint: &Endpoint) -> Result<Self> {
+        endpoint.validate()?;
+        let username = endpoint
+            .username
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| Error::InvalidArgument("winrm devices need a username".into()))?
+            .to_string();
+        let password = endpoint
+            .password
+            .as_ref()
+            .map(|p| p.expose().to_string())
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| Error::InvalidArgument("winrm devices need a password".into()))?;
+        let use_tls = match endpoint.option("tls") {
+            Some("true" | "1" | "on" | "yes" | "strict") => true,
+            Some("false" | "0" | "off" | "no") => false,
+            None => endpoint.effective_port() == Some(5986),
+            Some(other) => {
+                return Err(Error::InvalidArgument(format!(
+                    "unknown winrm tls option {other:?} (true or false)"
+                )));
+            }
+        };
+        let config = WinrmConfig::from_host(
+            &endpoint.host,
+            endpoint.effective_port(),
+            use_tls,
+            username,
+            password,
+        );
+        let label = config.endpoint.clone();
+        let (closed_tx, _) = watch::channel(None);
+        Ok(Self {
+            config,
+            label,
+            closed_tx,
+        })
+    }
+}
+
+#[async_trait]
+impl SessionBackend for WinrmBackend {
+    fn protocol(&self) -> Protocol {
+        Protocol::Winrm
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            terminal: true,
+            ..BackendCapabilities::default()
+        }
+    }
+
+    fn describe(&self) -> String {
+        format!("winrm {}", self.label)
+    }
+
+    async fn connect(&self) -> Result<()> {
+        let config = self.config.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            WinrmClient::new(config).run_command("echo arc-ok")
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("winrm probe task failed: {e}")))??;
+        if output.exit_code != 0 {
+            return Err(Error::AuthFailed(format!(
+                "winrm probe exited with code {}: {}",
+                output.exit_code,
+                output.stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn wait_until_closed(&self) {
+        let mut rx = self.closed_tx.subscribe();
+        while rx.borrow().is_none() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    fn last_error(&self) -> Option<Error> {
+        self.closed_tx.borrow().clone()
+    }
+
+    fn frame(&self) -> Option<Frame> {
+        None
+    }
+
+    async fn frame_after(&self, _after: u64, _timeout: Duration) -> Result<Option<Frame>> {
+        Err(no_display())
+    }
+
+    async fn refresh(&self, _timeout: Duration) -> Result<Frame> {
+        Err(no_display())
+    }
+
+    async fn displays(&self) -> Result<Vec<DisplayInfo>> {
+        Err(no_display())
+    }
+
+    async fn input(&self, _events: &[InputEvent]) -> Result<()> {
+        Err(no_display())
+    }
+
+    async fn clipboard(&self, _op: ClipboardOp) -> Result<Option<String>> {
+        Err(no_display())
+    }
+
+    async fn disconnect(&self) {
+        let _ = self.closed_tx.send_if_modified(|slot| {
+            if slot.is_none() {
+                *slot = Some(Error::ConnectionClosed("winrm session closed".into()));
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+/// Factory for WinRM (`winrm`) backends.
+pub struct WinrmFactory;
+
+#[async_trait]
+impl BackendFactory for WinrmFactory {
+    fn protocol(&self) -> Protocol {
+        Protocol::Winrm
+    }
+
+    async fn create(&self, endpoint: &Endpoint) -> Result<Arc<dyn SessionBackend>> {
+        Ok(Arc::new(WinrmBackend::new(endpoint)?))
+    }
+}

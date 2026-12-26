@@ -7,6 +7,9 @@
 //! - **VMware vSphere / ESXi**: WebMKS `wss://{host}/ticket/{ticket}` URL descriptor
 //! - **Generic noVNC**: builds a `ws://`/`wss://` URL with optional `vncticket` / `path`
 
+pub mod backend;
+pub use backend::{ConsoleBackend, ConsoleFactory};
+
 use arc_core::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

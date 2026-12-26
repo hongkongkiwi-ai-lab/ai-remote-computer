@@ -9,9 +9,12 @@ repository.workspace = true
 description = "VM and cloud console ticket resolvers (Proxmox VE, Guacamole, vSphere WebMKS, noVNC)"
 
 [dependencies]
+arc-backend-vnc.workspace = true
 arc-core.workspace = true
+async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 ureq.workspace = true
 
 [lints]
