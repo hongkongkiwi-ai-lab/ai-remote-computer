@@ -1,9 +1,10 @@
 //! Windows Remote Desktop backend built on IronRDP's client engine.
 //!
-//! The backend negotiates CredSSP (NLA) or TLS with the server, renders the
-//! graphics pipeline (MS-RDPEGFX, without H.264) or the classic bitmap path,
-//! forwards pointer and keyboard input, and exchanges plain-text clipboard
-//! contents over CLIPRDR.
+//! The backend negotiates CredSSP (NLA, optionally with Kerberos/IAKerb) or TLS
+//! with the server, renders the graphics pipeline (MS-RDPEGFX, optional H.264)
+//! or the classic bitmap path, supports RemoteApp (RAIL) and optional RDPDR
+//! device/drive redirection, forwards pointer and keyboard input, and exchanges
+//! plain-text clipboard contents over CLIPRDR.
 //! Unlike VNC, RDP pushes every desktop change, so a frame is always current and
 //! `refresh` simply returns the newest one.
 
@@ -28,16 +29,19 @@ use arc_core::input::{ButtonState, InputEvent, Key, PointerButton};
 use async_trait::async_trait;
 use cliprdr::{ClipEvent, ClipboardProxy, HeadlessCliprdrFactory, PendingPaste};
 use ironrdp::client::config::{ClipboardType, ConfigBuilder, Destination};
+use ironrdp::client::h264::H264DecoderFactory;
 use ironrdp::client::output_channel;
 use ironrdp::client::rdp::{
     AutoReconnectDecision, RdpClient, RdpInputEvent, RdpInputSender, RdpOutputEvent,
 };
 use ironrdp::cliprdr::backend::ClipboardMessage;
 use ironrdp::cliprdr::pdu::{ClipboardFormat, ClipboardFormatId};
+use ironrdp::connector::credssp::KerberosConfig;
 use ironrdp::connector::{ConnectorError, ConnectorErrorKind};
 use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp::pdu::input::mouse::{MousePdu, PointerFlags};
 use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp::pdu::rdp::capability_sets::RailSupportLevel;
 use ironrdp::pdu::rdp::session_info::LogonErrorNotificationType;
 use keys::{Plan, Scan};
 use smallvec::SmallVec;
@@ -245,6 +249,23 @@ pub struct RdpBackend {
     desktop: Option<(u16, u16)>,
     /// Advertises the graphics pipeline (MS-RDPEGFX); without it the server sends classic bitmaps.
     graphics_pipeline: bool,
+    /// Enable H.264 decoding via platform default decoder (Media Foundation on Windows, OpenH264 when compiled).
+    h264: bool,
+    /// RemoteApp (RAIL) executable path/alias to launch instead of the desktop shell.
+    remote_app: Option<String>,
+    /// Working directory for the RemoteApp / alternate shell.
+    work_dir: Option<String>,
+    /// Optional Kerberos authentication strategy (`iakerb`, `auto`, or KDC proxy URL).
+    kerberos: Option<KerberosMode>,
+    /// Optional RDPDR (device/drive redirection) toggle.
+    #[cfg(feature = "rdpdr")]
+    rdpdr: bool,
+    /// Drive redirection selector (`all`, `none`, or comma-separated drive letters) when `rdpdr` is enabled.
+    #[cfg(feature = "rdpdr")]
+    drives: Option<String>,
+    /// Optional serial/parallel COM port redirection when `rdpdr` is enabled.
+    #[cfg(feature = "rdpdr")]
+    ports: bool,
     shared: Arc<Shared>,
     /// Text announced to the remote clipboard, served when the remote pastes.
     pending_paste: PendingPaste,
@@ -368,6 +389,39 @@ impl RdpBackend {
                 )));
             }
         };
+        let h264 = match endpoint.option("h264") {
+            None | Some("false") | Some("off") | Some("0") => false,
+            Some("true") | Some("on") | Some("1") | Some("auto") => true,
+            Some(other) => {
+                return Err(Error::InvalidArgument(format!(
+                    "unknown rdp h264 option {other:?} (auto, true or false)"
+                )));
+            }
+        };
+        let remote_app = endpoint
+            .option("remote-app")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let work_dir = endpoint
+            .option("work-dir")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let kerberos = parse_kerberos(endpoint.option("kerberos"), endpoint.option("kdc-url"))?;
+        let rdpdr = parse_bool_option(endpoint.option("rdpdr"), "rdpdr")?;
+        let ports = parse_bool_option(endpoint.option("ports"), "ports")?;
+        let drives = endpoint
+            .option("drives")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        #[cfg(not(feature = "rdpdr"))]
+        if rdpdr || ports || drives.is_some() {
+            return Err(Error::InvalidArgument(
+                "rdpdr/drives/ports require building arc-backend-rdp with feature \"rdpdr\"".into(),
+            ));
+        }
         Ok(Self {
             host: endpoint.host.clone(),
             port,
@@ -381,6 +435,16 @@ impl RdpBackend {
             },
             desktop,
             graphics_pipeline,
+            h264,
+            remote_app,
+            work_dir,
+            kerberos,
+            #[cfg(feature = "rdpdr")]
+            rdpdr,
+            #[cfg(feature = "rdpdr")]
+            drives,
+            #[cfg(feature = "rdpdr")]
+            ports,
             shared: Arc::new(Shared::new()),
             pending_paste: Arc::new(Mutex::new(None)),
             driver: Mutex::new(None),
@@ -403,12 +467,45 @@ impl RdpBackend {
             .with_platform(MajorPlatformType::WINDOWS)
             // Agents pass explicit credentials, so the server should not show a logon prompt.
             .with_autologon(true)
-            // No H.264 decoder on any platform (IronRDP would otherwise use Media Foundation on
-            // Windows). Without one the pipeline advertises no AVC capability set, so the server
-            // keeps to codecs IronRDP decodes itself.
-            .with_h264_decoder(None)
+            // Only advertise AVC when the caller enables `h264=auto|true`; otherwise
+            // keep to codecs IronRDP decodes itself.
+            .with_h264_decoder(if self.h264 {
+                H264DecoderFactory::platform_default()
+            } else {
+                None
+            })
             .with_graphics_pipeline(self.graphics_pipeline)
             .with_clipboard(ClipboardType::Enable);
+        if let Some(app) = &self.remote_app {
+            builder = builder
+                .with_remote_application_mode(true)
+                .with_rail_support_level(RailSupportLevel::SUPPORTED)
+                .with_alternate_shell(app.clone());
+            #[cfg(feature = "rail-dvc")]
+            {
+                builder = builder.with_rail_dvc(true);
+            }
+        }
+        if let Some(work_dir) = &self.work_dir {
+            builder = builder.with_work_dir(work_dir.clone());
+        }
+        if let Some(mode) = &self.kerberos {
+            let cfg = match mode {
+                KerberosMode::IAKerb => KerberosConfig::new_with_iakerb(self.host.clone()),
+                KerberosMode::KdcUrl(url) => {
+                    KerberosConfig::new_with_kdc_url(Some(url.clone()), self.host.clone())
+                        .map_err(|e| Error::InvalidArgument(format!("rdp kerberos kdc-url: {e}")))?
+                }
+            };
+            builder = builder.with_kerberos_config(cfg);
+        }
+        #[cfg(feature = "rdpdr")]
+        if self.rdpdr || self.drives.is_some() || self.ports {
+            builder = builder.with_rdpdr(true).with_ports(self.ports);
+            if let Some(drives) = &self.drives {
+                builder = builder.with_drive_redirection(parse_drive_redirection(drives)?);
+            }
+        }
         if let Some(domain) = &self.domain {
             builder = builder.with_domain(domain.clone());
         }
@@ -703,6 +800,74 @@ fn parse_layout(value: &str) -> Result<u32> {
             "rdp option layout must be a decimal or 0x-prefixed number, got {value:?}"
         ))
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KerberosMode {
+    /// Use IAKerb extension to proxy KDC communication over the RDP connection.
+    IAKerb,
+    /// Use an explicit HTTPS KDC proxy URL.
+    KdcUrl(String),
+}
+
+fn parse_kerberos(kerberos: Option<&str>, kdc_url: Option<&str>) -> Result<Option<KerberosMode>> {
+    if let Some(url) = kdc_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(KerberosMode::KdcUrl(url.to_string())));
+    }
+    let Some(value) = kerberos.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "off" | "false" | "0" | "none" => Ok(None),
+        "iakerb" | "auto" | "true" | "1" | "on" => Ok(Some(KerberosMode::IAKerb)),
+        _ if value.starts_with("https://") || value.starts_with("http://") => {
+            Ok(Some(KerberosMode::KdcUrl(value.to_string())))
+        }
+        other => Err(Error::InvalidArgument(format!(
+            "unknown rdp kerberos option {other:?} (iakerb, auto, off, or https:// KDC proxy URL)"
+        ))),
+    }
+}
+
+fn parse_bool_option(value: Option<&str>, name: &str) -> Result<bool> {
+    match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("false") | Some("off") | Some("0") | Some("no") => Ok(false),
+        Some("true") | Some("on") | Some("1") | Some("yes") => Ok(true),
+        Some(other) => Err(Error::InvalidArgument(format!(
+            "unknown rdp {name} option {other:?} (true or false)"
+        ))),
+    }
+}
+
+#[cfg(feature = "rdpdr")]
+fn parse_drive_redirection(
+    value: &str,
+) -> Result<ironrdp::pdu::rdp::client_info::DriveRedirection> {
+    use ironrdp::pdu::rdp::client_info::DriveRedirection;
+    match value.trim().to_ascii_lowercase().as_str() {
+        "all" | "*" => Ok(DriveRedirection::all()),
+        "none" | "off" => Ok(DriveRedirection::empty()),
+        "dynamic" => Ok(DriveRedirection::dynamic()),
+        other => {
+            let mut drives = DriveRedirection::empty();
+            for part in other.split(',') {
+                let letter = part.trim().trim_end_matches(':');
+                let mut chars = letter.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) if c.is_ascii_alphabetic() => {
+                        let idx = (c.to_ascii_uppercase() as u8) - b'A';
+                        drives.set_drive(idx, true);
+                    }
+                    _ => {
+                        return Err(Error::InvalidArgument(format!(
+                            "invalid rdp drives entry {part:?} (expected all, none, dynamic, or comma-separated drive letters)"
+                        )));
+                    }
+                }
+            }
+            Ok(drives)
+        }
+    }
 }
 
 fn button_bit(button: PointerButton) -> u8 {
@@ -1216,5 +1381,36 @@ mod tests {
         assert!(pipeline(None).unwrap());
         assert!(!pipeline(Some("bitmap")).unwrap());
         assert!(pipeline(Some("avc")).is_err());
+    }
+
+    #[test]
+    fn h264_remote_app_kerberos_and_rdpdr_options_build_cleanly() {
+        let mut endpoint = Endpoint::new(Protocol::Rdp, "win.example");
+        endpoint.username = Some("user".into());
+        endpoint.password = Some(SecretString::new("secret"));
+        endpoint.options.insert("h264".into(), "auto".into());
+        endpoint
+            .options
+            .insert("remote-app".into(), "||notepad".into());
+        endpoint
+            .options
+            .insert("work-dir".into(), "C:\\Temp".into());
+        endpoint.options.insert("kerberos".into(), "iakerb".into());
+        let backend = RdpBackend::new(&endpoint).unwrap();
+        assert!(backend.h264);
+        assert_eq!(backend.remote_app.as_deref(), Some("||notepad"));
+        assert_eq!(backend.work_dir.as_deref(), Some("C:\\Temp"));
+        assert!(matches!(backend.kerberos, Some(KerberosMode::IAKerb)));
+        assert!(backend.build_config().is_ok());
+
+        endpoint
+            .options
+            .insert("kerberos".into(), "https://kdc.example/KdcProxy".into());
+        let backend = RdpBackend::new(&endpoint).unwrap();
+        assert!(backend.build_config().is_ok());
+
+        endpoint.options.insert("rdpdr".into(), "true".into());
+        #[cfg(not(feature = "rdpdr"))]
+        assert!(RdpBackend::new(&endpoint).is_err());
     }
 }

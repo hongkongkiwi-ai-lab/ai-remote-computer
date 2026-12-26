@@ -17,6 +17,7 @@ pub mod client;
 #[doc(hidden)]
 pub mod decode;
 mod keysym;
+pub mod ra2;
 #[doc(hidden)]
 pub mod record;
 #[doc(hidden)]
@@ -24,6 +25,7 @@ pub mod rfb;
 #[doc(hidden)]
 pub mod tight;
 mod tls;
+pub mod ws;
 
 #[cfg(test)]
 mod tests;

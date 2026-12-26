@@ -302,3 +302,65 @@ has. `ocr_language` is the tesseract language string for the device (`eng` by
 default, several as `eng+deu`); each part may only hold ASCII letters, digits
 and `_`. Recognition uses `--psm 11` (sparse text) and gives word boxes;
 matching rules are in [architecture.md](architecture.md#ocr).
+
+## VNC extensions
+
+In addition to the classic RFB encodings and ARD/RSA/SRP authentication,
+`arc-backend-vnc` supports:
+
+- **Cursor pseudo-encoding (`-239`)**: decodes RGBA cursor shapes, hotspot
+  coordinates, and bitmasks into `CursorShape` updates published on the shared
+  session watch channel.
+- **RealVNC AES-EAX (`RA2` / `RA2ne`)**: security types `129` (encrypted) and
+  `130` (unencrypted), selectable via `security=ra2` or `security=ra2ne` (and
+  included in `auto` when credentials are available). Uses RSA-PKCS#1 v1.5 key
+  exchange with SHA-1 derived keys and CMAC/AES-128-EAX framing.
+- **WebSocket transport & tickets**: `ws=true`/`false` (or a `ws://`/`wss://`
+  host), `ws-path`, `origin`, and `ticket` (appended as `vncticket`) for
+  noVNC, websockify, Proxmox, and OpenStack consoles.
+
+## RDP extensions
+
+`arc-backend-rdp` adds optional IronRDP features gated behind Cargo features
+(`rdpdr`, `remote-app`, `h264`):
+
+- **Device & drive redirection (`rdpdr`)**: `rdpdr=true`, `drives=all|none|dynamic|<letters>`,
+  and `ports=true` for serial/parallel redirection (requires the `rdpdr` feature).
+- **RemoteApp (`remote-app`)**: `remote-app=<path>` and `work-dir=<path>` for
+  RAIL sessions (requires the `remote-app` feature).
+- **Kerberos (`kerberos`, `kdc-url`)**: `kerberos=iakerb|auto|off|https://...`
+  for IAKERB or KDC proxy authentication.
+- **H.264 / AVC (`h264`)**: `h264=auto|true|false` for MS-RDPEGFX/MS-RDPEVOR
+  video decoding (uses OpenH264 when built with the `h264` feature, or Media
+  Foundation on Windows).
+
+## Additional protocol crates
+
+The workspace also provides clean-room protocol crates wired into `Protocol`:
+
+- **`cdp` (`arc-backend-cdp`)**: Chrome DevTools Protocol client (default port
+  `9222`) for target discovery, navigation, JS evaluation, viewport screenshots,
+  accessibility tree snapshots, input dispatch, and CSS selector queries.
+- **`arc-node` (`crates/arc-node`)**: platform-neutral UI tree model
+  (`AccessibilityPlatform`, `UiNode`), wire protocol (`NodeRequest`/`NodeResponse`),
+  and TCP/Unix JSON-lines `NodeClient` mirroring UI Automation, NSAccessibility,
+  and AT-SPI.
+- **`winrm` (`arc-backend-winrm`)**: Windows Remote Management WS-Man HTTP/HTTPS
+  SOAP client (default port `5985`/`5986`) for shell creation, command
+  execution, base64 stream decoding, and cleanup.
+- **`console` (`arc-backend-console`)**: VM and cloud console WebSocket ticket
+  resolvers (default port `443`) for Proxmox VE, Apache Guacamole, VMware
+  vSphere/ESXi WebMKS, and generic noVNC endpoints.
+
+## MCP resources, progress, and human handoff
+
+- **MCP resources**: `arc://devices`, `arc://sessions`, and per-session
+  `arc://sessions/{id}/status`, `/screenshot`, `/history`, and `/handoff` (plus
+  matching resource templates).
+- **MCP progress notifications**: `terminal` and `file_transfer` emit progress
+  notifications when the client supplies a progress token.
+- **Human handoff & live view**: MCP tools (`handoff_status`, `request_handoff`,
+  `resume_handoff`), REST endpoints (`GET/POST/DELETE /api/sessions/{id}/handoff`),
+  and an HTML live view (`GET /api/sessions/{id}/live`) let a human operator
+  pause agent input/terminal/file-mutation actions, inspect the screen, and
+  resume when ready.

@@ -19,6 +19,10 @@ arc-backend-vnc = { path = "crates/arc-backend-vnc" }
 arc-backend-rdp = { path = "crates/arc-backend-rdp" }
 arc-backend-rustdesk = { path = "crates/arc-backend-rustdesk" }
 arc-backend-android = { path = "crates/arc-backend-android" }
+arc-backend-cdp = { path = "crates/arc-backend-cdp" }
+arc-backend-winrm = { path = "crates/arc-backend-winrm" }
+arc-backend-console = { path = "crates/arc-backend-console" }
+arc-node = { path = "crates/arc-node" }
 arc-ocr = { path = "crates/arc-ocr" }
 arc-server = { path = "crates/arc-server" }
 arc-ssh = { path = "crates/arc-ssh" }
@@ -60,6 +64,7 @@ tokio-util = "0.7"
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "std"] }
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 zeroize = "1"
 
 [workspace.lints.rust]

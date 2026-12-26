@@ -1,0 +1,18 @@
+[package]
+name = "arc-backend-console"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "VM and cloud console ticket resolvers (Proxmox VE, Guacamole, vSphere WebMKS, noVNC)"
+
+[dependencies]
+arc-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+
+[lints]
+workspace = true

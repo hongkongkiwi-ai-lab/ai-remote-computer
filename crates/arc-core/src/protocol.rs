@@ -25,6 +25,12 @@ pub enum Protocol {
     Ssh,
     /// Android device over ADB (`screencap` frames, `input` events).
     Android,
+    /// Chrome DevTools Protocol (browser automation & DOM/AX inspection).
+    Cdp,
+    /// Windows Remote Management (WS-Man HTTP/HTTPS SOAP shell).
+    Winrm,
+    /// VM / cloud console (Proxmox VE, Guacamole, vSphere WebMKS, noVNC).
+    Console,
 }
 
 impl Protocol {
@@ -36,6 +42,9 @@ impl Protocol {
             Protocol::Rustdesk => None,
             Protocol::Ssh => Some(22),
             Protocol::Android => None,
+            Protocol::Cdp => Some(9222),
+            Protocol::Winrm => Some(5985),
+            Protocol::Console => Some(443),
         }
     }
 
@@ -48,10 +57,13 @@ impl Protocol {
             Protocol::Rustdesk => "RustDesk via headless-client sidecar",
             Protocol::Ssh => "SSH (terminal and files, no display)",
             Protocol::Android => "Android device over ADB",
+            Protocol::Cdp => "Chrome DevTools Protocol (browser & DOM/AX tree)",
+            Protocol::Winrm => "WinRM (WS-Man HTTP/HTTPS SOAP shell)",
+            Protocol::Console => "VM / cloud console (Proxmox, Guacamole, vSphere, noVNC)",
         }
     }
 
-    pub fn all() -> [Protocol; 6] {
+    pub fn all() -> [Protocol; 9] {
         [
             Protocol::Vnc,
             Protocol::Ard,
@@ -59,6 +71,9 @@ impl Protocol {
             Protocol::Rustdesk,
             Protocol::Ssh,
             Protocol::Android,
+            Protocol::Cdp,
+            Protocol::Winrm,
+            Protocol::Console,
         ]
     }
 }
@@ -72,6 +87,9 @@ impl fmt::Display for Protocol {
             Protocol::Rustdesk => "rustdesk",
             Protocol::Ssh => "ssh",
             Protocol::Android => "android",
+            Protocol::Cdp => "cdp",
+            Protocol::Winrm => "winrm",
+            Protocol::Console => "console",
         };
         f.write_str(name)
     }
@@ -88,8 +106,11 @@ impl FromStr for Protocol {
             "rustdesk" => Ok(Protocol::Rustdesk),
             "ssh" | "sftp" => Ok(Protocol::Ssh),
             "android" | "adb" => Ok(Protocol::Android),
+            "cdp" | "chrome" | "devtools" => Ok(Protocol::Cdp),
+            "winrm" | "wsman" => Ok(Protocol::Winrm),
+            "console" | "proxmox" | "guacamole" | "vsphere" | "novnc" => Ok(Protocol::Console),
             other => Err(Error::InvalidArgument(format!(
-                "unknown protocol {other:?} (expected vnc, ard, rdp, rustdesk, ssh or android)"
+                "unknown protocol {other:?} (expected vnc, ard, rdp, rustdesk, ssh, android, cdp, winrm or console)"
             ))),
         }
     }
