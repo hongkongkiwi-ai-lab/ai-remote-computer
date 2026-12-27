@@ -13,14 +13,23 @@ publish.workspace = true
 name = "arc"
 path = "src/main.rs"
 
+[features]
+default = []
+android = ["dep:arc-backend-android"]
+cdp = ["dep:arc-backend-cdp"]
+console = ["dep:arc-backend-console"]
+rustdesk = ["dep:arc-backend-rustdesk"]
+winrm = ["dep:arc-backend-winrm"]
+all-backends = ["android", "cdp", "console", "rustdesk", "winrm"]
+
 [dependencies]
 arc-backend-rdp.workspace = true
-arc-backend-android.workspace = true
-arc-backend-cdp.workspace = true
-arc-backend-console.workspace = true
-arc-backend-rustdesk.workspace = true
+arc-backend-android = { workspace = true, optional = true }
+arc-backend-cdp = { workspace = true, optional = true }
+arc-backend-console = { workspace = true, optional = true }
+arc-backend-rustdesk = { workspace = true, optional = true }
 arc-backend-vnc.workspace = true
-arc-backend-winrm.workspace = true
+arc-backend-winrm = { workspace = true, optional = true }
 arc-core.workspace = true
 arc-ocr.workspace = true
 arc-policy.workspace = true
