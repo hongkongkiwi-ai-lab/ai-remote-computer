@@ -148,15 +148,10 @@ pub fn router(app: Arc<App>, tokens: Arc<Tokens>, rate_limit_per_minute: u32) ->
         .route("/api/sessions/{id}/dom/navigate", post(dom_navigate))
         .route("/api/sessions/{id}/dom/eval", post(dom_eval))
         .route("/api/sessions/{id}/files", post(file_transfer))
-        .route("/api/sessions/{id}/file_manage", post(file_manage))
-        .layer(DefaultBodyLimit::max(MAX_BODY));
-    let default_mcp_agent = auth
-        .agents()
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| ANONYMOUS_AGENT.to_string());
+        .route("/api/sessions/{id}/file_manage", post(file_manage));
+    let default_agent = default_mcp_agent(&auth);
     {
-        let (app, agent) = (app.clone(), default_mcp_agent);
+        let (app, agent) = (app.clone(), default_agent);
         let service = StreamableHttpService::new(
             move || Ok(ArcMcp::for_http(app.clone(), Agent::new(agent.clone()))),
             LocalSessionManager::default().into(),
@@ -176,9 +171,148 @@ pub fn router(app: Arc<App>, tokens: Arc<Tokens>, rate_limit_per_minute: u32) ->
     }
     let gate_state = state.clone();
     router
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(axum::middleware::from_fn(enforce_body_limit))
         .layer(axum::middleware::from_fn_with_state(gate_state, gate))
         .layer(axum::middleware::from_fn_with_state(auth, require_token))
+        .layer(axum::middleware::from_fn(validate_origin))
         .with_state(state)
+}
+
+/// The agent bound to the unprefixed `/mcp` endpoint: the first configured
+/// agent alphabetically, or `anonymous` when no tokens are configured.
+fn default_mcp_agent(tokens: &Tokens) -> String {
+    tokens
+        .agents()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| ANONYMOUS_AGENT.to_string())
+}
+
+/// Enforces `MAX_BODY` on MCP Streamable HTTP routes (whose Tower service does
+/// not inspect Axum's `DefaultBodyLimit` extension) and rejects oversized
+/// `Content-Length` headers early across all routes.
+async fn enforce_body_limit(request: Request, next: Next) -> Response {
+    if let Some(len) = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        && len > MAX_BODY
+    {
+        return ApiError::payload_too_large("request body exceeds maximum allowed size");
+    }
+    let path = request.uri().path();
+    let is_mcp_post =
+        request.method() == Method::POST && (path == "/mcp" || path.starts_with("/mcp/"));
+    if is_mcp_post {
+        let (parts, body) = request.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY).await else {
+            return ApiError::payload_too_large("request body exceeds maximum allowed size");
+        };
+        let request = Request::from_parts(parts, axum::body::Body::from(bytes));
+        return next.run(request).await;
+    }
+    next.run(request).await
+}
+
+/// Rejects cross-origin browser requests to `/mcp`, `/mcp/{agent}`, and `/api/*`
+/// to mitigate DNS rebinding and CSRF. Requests without an `Origin` header
+/// (CLI and native MCP clients) are allowed.
+async fn validate_origin(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if path == "/health" || path == "/healthz" {
+        return next.run(request).await;
+    }
+    let Some(origin_header) = request.headers().get(header::ORIGIN) else {
+        return next.run(request).await;
+    };
+    let Ok(origin) = origin_header.to_str() else {
+        return ApiError::forbidden("disallowed Origin header");
+    };
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
+    if !is_allowed_origin(origin, host) {
+        return ApiError::forbidden("disallowed Origin header");
+    }
+    next.run(request).await
+}
+
+fn is_allowed_origin(origin: &str, host_header: Option<&str>) -> bool {
+    let (default_port, authority) = if let Some(rest) = origin.strip_prefix("http://") {
+        (80u16, rest)
+    } else if let Some(rest) = origin.strip_prefix("https://") {
+        (443u16, rest)
+    } else {
+        return false;
+    };
+    let Some((origin_host, origin_port)) = parse_authority(authority) else {
+        return false;
+    };
+    if let Some(host_raw) = host_header {
+        let Some((req_host, req_port)) = parse_authority(host_raw.trim()) else {
+            return false;
+        };
+        let same_host = origin_host == req_host;
+        let same_port = match (origin_port, req_port) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            (Some(a), None) => a == default_port,
+            (None, Some(b)) => b == default_port,
+        };
+        if same_host && same_port {
+            return true;
+        }
+        return is_loopback_host(&origin_host) && is_loopback_host(&req_host);
+    }
+    is_loopback_host(&origin_host)
+}
+
+fn parse_authority(authority: &str) -> Option<(String, Option<u16>)> {
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@' | b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let ipv6 = &rest[..end];
+        if ipv6.is_empty() {
+            return None;
+        }
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.is_empty() {
+                return None;
+            }
+            Some(port_str.parse::<u16>().ok()?)
+        };
+        return Some((format!("[{}]", ipv6.to_ascii_lowercase()), port));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => {
+            if p.is_empty() || p.contains(':') {
+                return None;
+            }
+            (h, Some(p.parse::<u16>().ok()?))
+        }
+        None => (authority, None),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
 /// Per-agent rate limit and audit trail around every `/api` request.
@@ -260,7 +394,11 @@ async fn require_token(
     let Some(agent) = agent else {
         return ApiError::unauthorized("missing or invalid bearer token");
     };
-    if let Some(route_agent) = path.strip_prefix("/mcp/")
+    if path == "/mcp" {
+        if agent.name != default_mcp_agent(&tokens) {
+            return ApiError::forbidden("this token belongs to another agent");
+        }
+    } else if let Some(route_agent) = path.strip_prefix("/mcp/")
         && route_agent != agent.name
     {
         return ApiError::forbidden("this token belongs to another agent");
@@ -312,6 +450,10 @@ impl ApiError {
 
     fn forbidden(message: &str) -> Response {
         Self::body(StatusCode::FORBIDDEN, message)
+    }
+
+    fn payload_too_large(message: &str) -> Response {
+        Self::body(StatusCode::PAYLOAD_TOO_LARGE, message)
     }
 
     fn rate_limited(retry_after: u64) -> Response {
@@ -2088,5 +2230,171 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn mcp_root_rejects_non_default_agent_token() {
+        let multi_tokens = Arc::new(
+            Tokens::from_pairs(&[
+                "admin=aaaaaaaaaaaaaaaa".to_string(),
+                "viewer=bbbbbbbbbbbbbbbb".to_string(),
+            ])
+            .unwrap(),
+        );
+        let mut router = router(app().await, multi_tokens, DEFAULT_RATE_LIMIT);
+
+        // `admin` is alphabetically first (the default `/mcp` agent); `viewer`
+        // must be rejected on `/mcp` so it cannot assume `admin`'s identity.
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, "Bearer bbbbbbbbbbbbbbbb")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp = router.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Query parameters on `/mcp` must not bypass the check either.
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp?foo=bar")
+            .header(header::AUTHORIZATION, "Bearer bbbbbbbbbbbbbbbb")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp = router.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // `admin` calling `/mcp/viewer` is also rejected.
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp/viewer")
+            .header(header::AUTHORIZATION, "Bearer aaaaaaaaaaaaaaaa")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp = router.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // `admin` on `/mcp` and `viewer` on `/mcp/viewer` pass authentication
+        // (they reach the MCP service, not 401/403).
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, "Bearer aaaaaaaaaaaaaaaa")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp = router.call(req).await.unwrap();
+        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_ne!(resp.status(), StatusCode::FORBIDDEN);
+
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp/viewer")
+            .header(header::AUTHORIZATION, "Bearer bbbbbbbbbbbbbbbb")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp = router.call(req).await.unwrap();
+        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_ne!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn origin_validation_blocks_foreign_and_allows_loopback_or_same_host() {
+        let mut router = router(app().await, tokens(), DEFAULT_RATE_LIMIT);
+        let token = "Bearer 0123456789abcdef";
+
+        // Foreign origins are rejected on /api/*, /mcp, and /mcp/{agent}.
+        for (method, uri, origin) in [
+            ("GET", "/api/devices", "https://evil.example"),
+            ("POST", "/mcp", "https://evil.example"),
+            ("POST", "/mcp/tester", "https://evil.example"),
+            ("GET", "/api/devices", "http://localhost.evil.com"),
+            ("GET", "/api/devices", "http://localhost@evil.com"),
+            ("GET", "/api/devices", "null"),
+        ] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, token)
+                .header(header::ORIGIN, origin)
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.call(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for {method} {uri} with Origin={origin}"
+            );
+        }
+
+        // Loopback origins are allowed when targeting loopback or without Host.
+        for origin in [
+            "http://localhost:3000",
+            "https://localhost:8443",
+            "http://127.0.0.1:8787",
+            "http://[::1]:8787",
+        ] {
+            let req = axum::http::Request::builder()
+                .method("GET")
+                .uri("/api/devices")
+                .header(header::AUTHORIZATION, token)
+                .header(header::HOST, "127.0.0.1:8787")
+                .header(header::ORIGIN, origin)
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.call(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "origin={origin}");
+        }
+
+        // Same-origin matching Host is allowed; loopback Origin targeting a
+        // non-loopback Host is rejected.
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/devices")
+            .header(header::AUTHORIZATION, token)
+            .header(header::HOST, "arc.internal:8787")
+            .header(header::ORIGIN, "https://arc.internal:8787")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/devices")
+            .header(header::AUTHORIZATION, token)
+            .header(header::HOST, "arc.internal:8787")
+            .header(header::ORIGIN, "http://localhost:3000")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn body_limit_enforced_on_mcp_and_api_routes() {
+        let mut router = router(app().await, tokens(), DEFAULT_RATE_LIMIT);
+        let token = "Bearer 0123456789abcdef";
+        let oversized = vec![b'a'; MAX_BODY + 1];
+
+        for uri in ["/mcp", "/mcp/tester", "/api/sessions"] {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::AUTHORIZATION, token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(oversized.clone()))
+                .unwrap();
+            let resp = router.call(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "expected 413 for oversized body on {uri}"
+            );
+        }
     }
 }

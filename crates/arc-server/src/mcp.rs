@@ -589,7 +589,8 @@ impl ArcMcp {
         annotations(
             read_only_hint = false,
             destructive_hint = false,
-            idempotent_hint = true
+            idempotent_hint = true,
+            open_world_hint = true
         )
     )]
     async fn connect(
@@ -771,7 +772,8 @@ impl ArcMcp {
         annotations(
             read_only_hint = false,
             destructive_hint = true,
-            idempotent_hint = false
+            idempotent_hint = false,
+            open_world_hint = true
         )
     )]
     async fn input(
@@ -853,7 +855,8 @@ impl ArcMcp {
         annotations(
             read_only_hint = false,
             destructive_hint = false,
-            idempotent_hint = true
+            idempotent_hint = true,
+            open_world_hint = true
         )
     )]
     async fn clipboard(
@@ -988,7 +991,8 @@ impl ArcMcp {
         annotations(
             read_only_hint = false,
             destructive_hint = true,
-            idempotent_hint = false
+            idempotent_hint = false,
+            open_world_hint = true
         )
     )]
     async fn click_text(
@@ -1202,7 +1206,8 @@ impl ArcMcp {
         annotations(
             read_only_hint = false,
             destructive_hint = true,
-            idempotent_hint = false
+            idempotent_hint = false,
+            open_world_hint = true
         )
     )]
     async fn terminal(
@@ -1275,7 +1280,8 @@ impl ArcMcp {
         annotations(
             read_only_hint = false,
             destructive_hint = true,
-            idempotent_hint = true
+            idempotent_hint = true,
+            open_world_hint = true
         )
     )]
     async fn file_transfer(
@@ -1346,7 +1352,8 @@ impl ArcMcp {
         annotations(
             read_only_hint = false,
             destructive_hint = true,
-            idempotent_hint = false
+            idempotent_hint = false,
+            open_world_hint = true
         )
     )]
     async fn terminal_start(
@@ -1456,7 +1463,8 @@ impl ArcMcp {
         annotations(
             read_only_hint = false,
             destructive_hint = true,
-            idempotent_hint = false
+            idempotent_hint = false,
+            open_world_hint = true
         )
     )]
     async fn file_manage(
@@ -1541,7 +1549,8 @@ impl ArcMcp {
         annotations(
             read_only_hint = false,
             destructive_hint = false,
-            idempotent_hint = true
+            idempotent_hint = true,
+            open_world_hint = true
         )
     )]
     async fn reconnect(
@@ -1711,7 +1720,8 @@ impl ArcMcp {
         annotations(
             read_only_hint = false,
             destructive_hint = false,
-            idempotent_hint = false
+            idempotent_hint = false,
+            open_world_hint = true
         )
     )]
     async fn dom_navigate(
@@ -1734,7 +1744,8 @@ impl ArcMcp {
         annotations(
             read_only_hint = false,
             destructive_hint = true,
-            idempotent_hint = false
+            idempotent_hint = false,
+            open_world_hint = true
         )
     )]
     async fn dom_eval(
@@ -2011,5 +2022,39 @@ impl ServerHandler for ArcMcp {
         Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
             vec![contents],
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_effect_tools_declare_open_world_hint() {
+        let tools = ArcMcp::tool_router().list_all();
+        for name in [
+            "connect",
+            "reconnect",
+            "input",
+            "clipboard",
+            "click_text",
+            "terminal",
+            "terminal_start",
+            "file_transfer",
+            "file_manage",
+            "dom_navigate",
+            "dom_eval",
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t.name.as_ref() == name)
+                .unwrap_or_else(|| panic!("tool {name} missing"));
+            let open_world = tool.annotations.as_ref().and_then(|a| a.open_world_hint);
+            assert_eq!(
+                open_world,
+                Some(true),
+                "expected open_world_hint=Some(true) on tool {name}"
+            );
+        }
     }
 }
