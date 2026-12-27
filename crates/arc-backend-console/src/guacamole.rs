@@ -555,15 +555,19 @@ impl SessionBackend for GuacamoleBackend {
     }
 
     fn describe(&self) -> String {
-        format!("console (guacamole) {}", self.ws_url)
+        format!(
+            "console (guacamole) {}",
+            arc_core::redact_secrets(&self.ws_url)
+        )
     }
 
     async fn connect(&self) -> Result<()> {
-        let mut req = self
-            .ws_url
-            .clone()
-            .into_client_request()
-            .map_err(|e| Error::InvalidArgument(format!("invalid guacamole URL: {e}")))?;
+        let mut req = self.ws_url.clone().into_client_request().map_err(|e| {
+            Error::InvalidArgument(format!(
+                "invalid guacamole URL: {}",
+                arc_core::redact_secrets(&e.to_string())
+            ))
+        })?;
         let proto = GUAC_SUBPROTOCOL
             .parse()
             .map_err(|e| Error::Backend(format!("invalid guacamole subprotocol: {e}")))?;
@@ -575,9 +579,12 @@ impl SessionBackend for GuacamoleBackend {
             req.headers_mut().insert("Origin", val);
         }
 
-        let (ws, _) = connect_async(req)
-            .await
-            .map_err(|e| Error::ConnectionClosed(format!("guacamole connect failed: {e}")))?;
+        let (ws, _) = connect_async(req).await.map_err(|e| {
+            Error::ConnectionClosed(format!(
+                "guacamole connect failed: {}",
+                arc_core::redact_secrets(&e.to_string())
+            ))
+        })?;
         let (sink, mut stream) = ws.split();
         *self.sink.lock().await = Some(sink);
         let _ = self.closed_tx.send(None);

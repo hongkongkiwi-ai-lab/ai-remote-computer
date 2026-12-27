@@ -36,21 +36,7 @@ pub struct CdpTarget {
 }
 
 /// Simplified accessibility / DOM node returned by [`CdpClient::accessibility_snapshot`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DomNode {
-    pub id: String,
-    pub role: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub value: Option<String>,
-    #[serde(default)]
-    pub backend_dom_node_id: Option<i64>,
-    #[serde(default)]
-    pub ignored: bool,
-    #[serde(default)]
-    pub children: Vec<String>,
-}
+pub use arc_core::backend::DomNode;
 
 /// Discovers targets from a CDP HTTP endpoint (e.g. `http://127.0.0.1:9222`).
 pub fn list_targets(http_endpoint: &str) -> Result<Vec<CdpTarget>> {

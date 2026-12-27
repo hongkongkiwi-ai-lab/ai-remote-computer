@@ -238,8 +238,57 @@ pub trait SessionBackend: Send + Sync {
         ))
     }
 
+    /// Queries DOM elements matching a CSS selector (e.g. CDP).
+    async fn dom_query(&self, _selector: &str) -> Result<serde_json::Value> {
+        Err(Error::Unsupported(
+            "dom",
+            "this backend does not provide DOM/AX inspection".into(),
+        ))
+    }
+
+    /// Captures a simplified accessibility / DOM tree snapshot (e.g. CDP).
+    async fn ax_snapshot(&self) -> Result<Vec<DomNode>> {
+        Err(Error::Unsupported(
+            "dom",
+            "this backend does not provide DOM/AX inspection".into(),
+        ))
+    }
+
+    /// Navigates the active page to a URL (e.g. CDP).
+    async fn dom_navigate(&self, _url: &str) -> Result<serde_json::Value> {
+        Err(Error::Unsupported(
+            "dom",
+            "this backend does not provide DOM navigation".into(),
+        ))
+    }
+
+    /// Evaluates a JavaScript expression in the active page context (e.g. CDP).
+    async fn dom_eval(&self, _expression: &str, _await_promise: bool) -> Result<serde_json::Value> {
+        Err(Error::Unsupported(
+            "dom",
+            "this backend does not provide DOM script evaluation".into(),
+        ))
+    }
+
     /// Releases every key and button this backend pressed, then closes the connection.
     async fn disconnect(&self);
+}
+
+/// Simplified accessibility / DOM node returned by [`SessionBackend::ax_snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DomNode {
+    pub id: String,
+    pub role: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub backend_dom_node_id: Option<i64>,
+    #[serde(default)]
+    pub ignored: bool,
+    #[serde(default)]
+    pub children: Vec<String>,
 }
 
 /// Creates backends for a protocol.

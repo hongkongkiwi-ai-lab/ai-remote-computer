@@ -1660,6 +1660,98 @@ impl ArcMcp {
     }
 
     #[tool(
+        name = "dom_query",
+        description = "Query DOM elements matching a CSS selector (CDP backend).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn dom_query(
+        &self,
+        Parameters(args): Parameters<DomQueryArgs>,
+    ) -> Result<Json<Value>, McpError> {
+        let started = Instant::now();
+        let result = self
+            .app
+            .dom_query(&self.agent, &args.id, &args.selector)
+            .await
+            .map(Json)
+            .map_err(mcp_error);
+        self.typed("dom_query", &args.id, started, result).await
+    }
+
+    #[tool(
+        name = "ax_snapshot",
+        description = "Capture a simplified accessibility / DOM tree snapshot (CDP backend).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn ax_snapshot(
+        &self,
+        Parameters(args): Parameters<SessionArgs>,
+    ) -> Result<Json<Vec<arc_core::backend::DomNode>>, McpError> {
+        let started = Instant::now();
+        let result = self
+            .app
+            .ax_snapshot(&self.agent, &args.id)
+            .await
+            .map(Json)
+            .map_err(mcp_error);
+        self.typed("ax_snapshot", &args.id, started, result).await
+    }
+
+    #[tool(
+        name = "dom_navigate",
+        description = "Navigate the active page to a URL (CDP backend).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    async fn dom_navigate(
+        &self,
+        Parameters(args): Parameters<DomNavigateArgs>,
+    ) -> Result<Json<Value>, McpError> {
+        let started = Instant::now();
+        let result = self
+            .app
+            .dom_navigate(&self.agent, &args.id, &args.url)
+            .await
+            .map(Json)
+            .map_err(mcp_error);
+        self.typed("dom_navigate", &args.id, started, result).await
+    }
+
+    #[tool(
+        name = "dom_eval",
+        description = "Evaluate a JavaScript expression in the active page (CDP backend).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn dom_eval(
+        &self,
+        Parameters(args): Parameters<DomEvalArgs>,
+    ) -> Result<Json<Value>, McpError> {
+        let started = Instant::now();
+        let result = self
+            .app
+            .dom_eval(&self.agent, &args.id, &args.expression, args.await_promise)
+            .await
+            .map(Json)
+            .map_err(mcp_error);
+        self.typed("dom_eval", &args.id, started, result).await
+    }
+
+    #[tool(
         name = "close_all_sessions",
         description = "Close every session this agent opened.",
         annotations(
@@ -1673,6 +1765,36 @@ impl ArcMcp {
         let result = Ok(Json(self.app.close_all(&self.agent).await));
         self.typed("close_all_sessions", "-", started, result).await
     }
+}
+
+/// Arguments for `dom_query`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DomQueryArgs {
+    /// Session id returned by `connect`.
+    pub id: String,
+    /// CSS selector to match.
+    pub selector: String,
+}
+
+/// Arguments for `dom_navigate`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DomNavigateArgs {
+    /// Session id returned by `connect`.
+    pub id: String,
+    /// Destination URL.
+    pub url: String,
+}
+
+/// Arguments for `dom_eval`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DomEvalArgs {
+    /// Session id returned by `connect`.
+    pub id: String,
+    /// JavaScript expression to evaluate.
+    pub expression: String,
+    /// Whether to await if the expression returns a Promise.
+    #[serde(default)]
+    pub await_promise: bool,
 }
 
 /// Arguments for `request_handoff`.

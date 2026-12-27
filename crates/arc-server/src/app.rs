@@ -982,6 +982,52 @@ impl App {
         Ok(state)
     }
 
+    /// Queries DOM elements matching a CSS selector on a DOM-capable session (e.g. CDP).
+    pub async fn dom_query(
+        &self,
+        agent: &Agent,
+        id: &str,
+        selector: &str,
+    ) -> Result<serde_json::Value> {
+        let handle = self.check_session(agent, id, Capability::Screenshot)?;
+        handle.dom_query(selector).await
+    }
+
+    /// Captures a simplified accessibility / DOM tree snapshot on a DOM-capable session.
+    pub async fn ax_snapshot(
+        &self,
+        agent: &Agent,
+        id: &str,
+    ) -> Result<Vec<arc_core::backend::DomNode>> {
+        let handle = self.check_session(agent, id, Capability::Screenshot)?;
+        handle.ax_snapshot().await
+    }
+
+    /// Navigates the active page on a DOM-capable session to `url`.
+    pub async fn dom_navigate(
+        &self,
+        agent: &Agent,
+        id: &str,
+        url: &str,
+    ) -> Result<serde_json::Value> {
+        let handle = self.check_session(agent, id, Capability::Input)?;
+        self.check_not_paused(agent, id)?;
+        handle.dom_navigate(url).await
+    }
+
+    /// Evaluates a JavaScript expression in the active page on a DOM-capable session.
+    pub async fn dom_eval(
+        &self,
+        agent: &Agent,
+        id: &str,
+        expression: &str,
+        await_promise: bool,
+    ) -> Result<serde_json::Value> {
+        let handle = self.check_session(agent, id, Capability::Input)?;
+        self.check_not_paused(agent, id)?;
+        handle.dom_eval(expression, await_promise).await
+    }
+
     /// Connects a closed or failed session again, keeping its id. The policy
     /// is applied to the saved device, as for every other call.
     pub async fn reconnect(&self, agent: &Agent, id: &str) -> Result<arc_core::SessionSummary> {

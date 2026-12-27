@@ -62,14 +62,16 @@ impl AuditLog {
     /// Appends one line. Logging never fails the action it describes: an
     /// unwritable log is reported and then skipped.
     pub async fn record(&self, entry: AuditEntry<'_>) {
+        let redacted_target = arc_core::redact_secrets(entry.target);
+        let redacted_error = entry.error.map(arc_core::redact_secrets);
         let mut line = json!({
             "ts": unix_ms(),
             "transport": entry.transport,
             "agent": entry.agent,
             "action": entry.action,
-            "target": entry.target,
+            "target": redacted_target,
             "ok": entry.ok,
-            "error": entry.error,
+            "error": redacted_error,
             "duration_ms": entry.duration_ms,
         })
         .to_string();
