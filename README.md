@@ -1,9 +1,21 @@
-# ai-remote-computer
+![Agents  /  MCP + REST · Remote desktops](.github/readme.svg)
 
-`arc` gives AI agents a remote desktop: one MCP server (and REST API) in front of
-VNC, macOS Screen Sharing, Windows RDP and RustDesk. The agent lists devices,
-opens a session, looks at screenshots, clicks and types, waits for the screen to
-change, finds text with OCR, and closes the session.
+# AI Remote Computer
+
+**Give an agent a desktop it can see and control. The same commands work across VNC, macOS Screen Sharing, Windows RDP and RustDesk.**
+
+[Install](#install) · [Quick start](#quick-start) · [MCP tools](#mcp-tools) · [REST API](#rest-api) · [Access policy](docs/security.md)
+
+Start with `arc doctor` to check this machine. Once you have saved an authorized device, try a read-only session before granting input.
+
+| Step | MCP tool | What to check |
+| --- | --- | --- |
+| Choose a device | `list_devices` | The agent sees only the devices it can use. |
+| Open a session | `connect` | Keep the returned session ID for subsequent calls. |
+| Inspect the screen | `screenshot` | Use a crop or a maximum width to limit the image. |
+| Finish | `close_session` | Release the remote connection. |
+
+## Session capabilities
 
 - **Multiple protocols, one tool set.** `vnc`, `ard` (macOS Screen Sharing),
   `rdp` and `rustdesk` devices all expose the same MCP tools and REST routes.

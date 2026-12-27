@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 252" width="1200" height="252" role="img" aria-labelledby="title">
+  <title id="title">Remote desktops · Agents  /  MCP + REST</title>
+  <defs>
+    <linearGradient id="sky"><stop stop-color="#111936"/><stop offset="1" stop-color="#254cae"/></linearGradient>
+    <linearGradient id="sun" x2="0" y2="1"><stop stop-color="#a6ffdf"/><stop offset="1" stop-color="#8bcaff"/></linearGradient>
+    <linearGradient id="fade"><stop stop-color="#111936"/><stop offset=".35" stop-color="#111936" stop-opacity=".96"/><stop offset=".7" stop-color="#111936" stop-opacity="0"/></linearGradient>
+    <pattern id="stars" width="139" height="77" patternUnits="userSpaceOnUse">
+      <path fill="white" opacity=".5" d="M22 59h2v2h-2zM101 24h3v3h-3zM110 63h1v1h-1z"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="252" fill="url(#sky)"/>
+  <rect width="1200" height="252" fill="url(#stars)"/>
+  <g fill="none" transform="translate(951 126) rotate(-24)" stroke="#8bcaff">
+    <ellipse rx="157" ry="80" opacity="0.55" stroke-width="1.5"/><ellipse rx="183" ry="92" opacity="0.50" stroke-width="1.5"/><ellipse rx="209" ry="104" opacity="0.44" stroke-width="1.5"/><ellipse rx="235" ry="116" opacity="0.39" stroke-width="1.5"/><ellipse rx="261" ry="128" opacity="0.33" stroke-width="1.5"/><ellipse rx="287" ry="140" opacity="0.28" stroke-width="1.5"/><ellipse rx="313" ry="152" opacity="0.22" stroke-width="1.5"/><ellipse rx="339" ry="164" opacity="0.17" stroke-width="1.5"/>
+    <ellipse rx="210" ry="104" stroke="#a6ffdf" stroke-width="3" stroke-dasharray="6 14"/>
+    <circle cx="-157" r="9" fill="#8bcaff"/><circle cx="183" r="7" fill="#a6ffdf"/><circle cy="-104" r="6" fill="#a6ffdf"/>
+  </g>
+  <circle cx="951" cy="126" r="84" fill="#111936" stroke="#8bcaff" stroke-width="2"/>
+  <circle cx="951" cy="126" r="73" fill="#8bcaff"/>
+  <path d="M42 76H14Q7 76 7 69V20Q7 13 14 13H86Q93 13 93 20V51M32 89H50M41 76V89M49 43 65 89 72 72 91 66Z" transform="translate(901 76)" stroke-width="6" stroke-linejoin="round" stroke-linecap="round" stroke="#111936" fill="none"/>
+  <rect width="1200" height="252" fill="url(#fade)"/>
+  <g fill="#8bcaff">
+    <path d="M62 84l14-26h11L73 84zm18 0 14-26h11L91 84z"/>
+    <text x="124" y="78" font-family="Menlo,Consolas,monospace" font-size="21" font-weight="bold" letter-spacing="3">AGENTS  /  MCP + REST</text>
+  </g>
+  <text x="59" y="178" font-family="Arial,Helvetica,sans-serif" font-weight="bold" letter-spacing="-2" font-size="76" fill="#fffaf1">Remote desktops</text>
+</svg>
