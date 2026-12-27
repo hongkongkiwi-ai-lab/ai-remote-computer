@@ -52,7 +52,11 @@ pub fn set_cli_overrides(proxy: Option<&str>, no_proxy: Option<&str>) {
         no_proxy: non_empty(no_proxy),
     };
     let env: HashMap<String, String> = std::env::vars().collect();
-    if let Some(warning) = detect_override_warning(&env, overrides.proxy.as_deref(), overrides.no_proxy.as_deref()) {
+    if let Some(warning) = detect_override_warning(
+        &env,
+        overrides.proxy.as_deref(),
+        overrides.no_proxy.as_deref(),
+    ) {
         eprintln!("{warning}");
     }
     let _ = CLI_OVERRIDES.set(overrides);
@@ -104,7 +108,10 @@ fn lookup_ci<'a>(env: &'a HashMap<String, String>, canonical: &str) -> Option<(&
 }
 
 /// Collect all active environment variables matching any canonical key (case-insensitively).
-fn active_env_vars<'a>(env: &'a HashMap<String, String>, canonical_keys: &[&str]) -> Vec<(&'a str, String)> {
+fn active_env_vars<'a>(
+    env: &'a HashMap<String, String>,
+    canonical_keys: &[&str],
+) -> Vec<(&'a str, String)> {
     let mut found: Vec<(&'a str, String)> = Vec::new();
     for canonical in canonical_keys {
         let mut per_key: Vec<(&'a str, String)> = env
@@ -125,9 +132,7 @@ pub fn redact_proxy_url(raw: &str) -> String {
         Some(idx) => (&trimmed[..idx + 3], &trimmed[idx + 3..]),
         None => ("", trimmed),
     };
-    let authority_end = rest
-        .find(['/', '?', '#'])
-        .unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let suffix = &rest[authority_end..];
     let Some(at_idx) = authority.rfind('@') else {
@@ -170,10 +175,7 @@ pub fn detect_override_warning(
     if let Some(cli_val) = non_empty(cli_no_proxy) {
         let active = active_env_vars(env, NO_PROXY_ENV_KEYS);
         if !active.is_empty() {
-            let desc: Vec<String> = active
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
+            let desc: Vec<String> = active.iter().map(|(k, v)| format!("{k}={v}")).collect();
             warnings.push(format!(
                 "Warning: --no-proxy ({cli_val}) overrides environment variable(s): {}",
                 desc.join(", ")
@@ -202,7 +204,11 @@ impl ProxyConfig {
     pub fn from_env() -> Self {
         let overrides = cli_overrides();
         let env: HashMap<String, String> = std::env::vars().collect();
-        Self::from_map_and_cli(&env, overrides.proxy.as_deref(), overrides.no_proxy.as_deref())
+        Self::from_map_and_cli(
+            &env,
+            overrides.proxy.as_deref(),
+            overrides.no_proxy.as_deref(),
+        )
     }
 
     /// Resolve proxy configuration from an explicit environment map and optional CLI flags.
@@ -244,9 +250,8 @@ impl ProxyConfig {
         mut builder: ConfigBuilder<AgentScope>,
     ) -> Result<ConfigBuilder<AgentScope>, String> {
         if let Some(ref raw_url) = self.proxy_url {
-            let parsed = Proxy::new(raw_url).map_err(|e| {
-                format!("Invalid proxy URL '{}': {e}", redact_proxy_url(raw_url))
-            })?;
+            let parsed = Proxy::new(raw_url)
+                .map_err(|e| format!("Invalid proxy URL '{}': {e}", redact_proxy_url(raw_url)))?;
             let proxy = if let Some(ref no_proxy) = self.no_proxy {
                 let mut pb = Proxy::builder(parsed.protocol())
                     .host(parsed.host())
@@ -258,11 +263,7 @@ impl ProxyConfig {
                 if let Some(pass) = parsed.password() {
                     pb = pb.password(pass);
                 }
-                for entry in no_proxy
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                for entry in no_proxy.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     pb = pb.no_proxy(entry);
                 }
                 pb.build().map_err(|e| {
@@ -341,10 +342,7 @@ mod tests {
             redact_proxy_url("http://proxy.internal:8080/foo?bar=1"),
             "http://proxy.internal:8080/foo?bar=1"
         );
-        assert_eq!(
-            redact_proxy_url("127.0.0.1:3128"),
-            "127.0.0.1:3128"
-        );
+        assert_eq!(redact_proxy_url("127.0.0.1:3128"), "127.0.0.1:3128");
     }
 
     #[test]
