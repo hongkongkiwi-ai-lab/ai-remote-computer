@@ -404,7 +404,7 @@ async fn spawn_guacd_ws_bridge(
              mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
                 let uri = req.uri().to_string();
                 assert!(
-                    uri.starts_with("/guacamole/websocket-tunnel"),
+                    uri.starts_with("/websocket-tunnel?"),
                     "unexpected guacamole WS URI: {uri}"
                 );
                 if let Some(proto) = req.headers().get("sec-websocket-protocol") {
