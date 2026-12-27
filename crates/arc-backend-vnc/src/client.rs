@@ -798,8 +798,8 @@ impl VncBackend {
             port,
             endpoint.option("ws"),
             endpoint.option("ws-path"),
-            endpoint.option("origin"),
             endpoint.option("ticket"),
+            endpoint.option("origin"),
             tls.mode,
         )?;
         let blank: Arc<[u8]> = Arc::from(vec![0u8; 0]);
@@ -1240,11 +1240,13 @@ pub struct SessionWriter {
 impl SessionWriter {
     async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let Some(sealer) = &mut self.sealer else {
-            return self.inner.write_all(bytes).await;
+            self.inner.write_all(bytes).await?;
+            return self.inner.flush().await;
         };
         self.records.clear();
         sealer.seal(bytes, &mut self.records);
-        self.inner.write_all(&self.records).await
+        self.inner.write_all(&self.records).await?;
+        self.inner.flush().await
     }
 }
 
@@ -1497,5 +1499,29 @@ impl BackendFactory for VncFactory {
 
     async fn create(&self, endpoint: &Endpoint) -> Result<Arc<dyn SessionBackend>> {
         Ok(Arc::new(VncBackend::new(endpoint)?))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vnc_backend_maps_ws_origin_and_ticket_without_swapping() {
+        let mut endpoint = Endpoint::new(Protocol::Vnc, "ws://127.0.0.1:6080/websockify");
+        endpoint
+            .options
+            .insert("origin".into(), "https://console.example.com".into());
+        endpoint.options.insert("ticket".into(), "tok-123".into());
+        let backend = VncBackend::new(&endpoint).unwrap();
+        let ws = backend.ws.unwrap();
+        assert_eq!(ws.origin.as_deref(), Some("https://console.example.com"));
+        assert!(ws.url.contains("vncticket=tok-123"), "url was {}", ws.url);
+        assert!(
+            !ws.url.contains("console.example.com"),
+            "origin leaked into url: {}",
+            ws.url
+        );
     }
 }

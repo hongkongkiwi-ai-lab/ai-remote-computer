@@ -116,6 +116,11 @@ jobs:
           ARC_TEST_VNC_PASSWORD: vncpass
           # Port 5902 is the same desktop behind x11vnc -ssl (VeNCrypt).
           ARC_TEST_VNC_TLS: 127.0.0.1:5902
+      - name: Live console test (noVNC and Proxmox WS over live x11vnc)
+        run: cargo test -p arc-backend-console --test live_console -- --ignored --nocapture --test-threads=1
+        env:
+          ARC_TEST_VNC: 127.0.0.1:5901
+          ARC_TEST_VNC_PASSWORD: vncpass
       - name: Live RDP test
         run: cargo test -p arc-backend-rdp --test live_rdp -- --ignored --nocapture
         env:
