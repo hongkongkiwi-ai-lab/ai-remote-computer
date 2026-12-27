@@ -153,8 +153,9 @@ jobs:
           winrm quickconfig -quiet
           Set-Item WSMan:\localhost\Service\Auth\Basic -Value $true
           Set-Item WSMan:\localhost\Service\AllowUnencrypted -Value $true
-          Set-Item WSMan:\localhost\Listener\*\Address -Value 127.0.0.1
+          Get-NetFirewallRule -DisplayName 'Windows Remote Management (HTTP-In)' -ErrorAction SilentlyContinue | Set-NetFirewallRule -RemoteAddress 127.0.0.1 -ErrorAction SilentlyContinue
           Restart-Service WinRM -Force
+          winrm enumerate winrm/config/listener
           $password = 'A1!' + [guid]::NewGuid().ToString('N')
           Write-Host "::add-mask::$password"
           New-LocalUser -Name 'arc-winrm-test' -Password (ConvertTo-SecureString $password -AsPlainText -Force) -PasswordNeverExpires -AccountNeverExpires -Description 'Throwaway account for live WinRM test'
