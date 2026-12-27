@@ -38,10 +38,19 @@ pub fn backends() -> Arc<BackendRegistry> {
 }
 
 pub async fn serve(args: ServeArgs) -> Result<(), String> {
+    let http_addr = args.resolve_http_addr()?;
     let config = config::Config::load(args.config.as_deref())?;
     let mut tokens =
         Tokens::from_entries(&config.tokens).map_err(|error| format!("configuration: {error}"))?;
     tokens.extend(Tokens::from_pairs(&args.tokens)?);
+    if let Some(api_key) = args
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tokens.extend(Tokens::from_pairs(&[format!("{}={api_key}", args.agent)])?);
+    }
     if let Some(source) = &config.source {
         tracing::info!(config = %source.display(), agents = config.policy.agents.len(), "policy loaded");
     }
@@ -100,11 +109,11 @@ pub async fn serve(args: ServeArgs) -> Result<(), String> {
     }
     let app = Arc::new(app);
 
-    match args.http {
+    match http_addr {
         Some(address) => {
             if tokens.is_empty() && !address.ip().is_loopback() {
                 return Err(format!(
-                    "refusing to listen on {address} without tokens: pass --token agent=secret (or list [[tokens]] in the config) so only known agents can connect"
+                    "refusing to listen on {address} without tokens: pass --token agent=secret, --api-key SECRET (or MCP_API_KEY), or list [[tokens]] in the config so only known agents can connect"
                 ));
             }
             if tokens.is_empty() {
@@ -116,7 +125,7 @@ pub async fn serve(args: ServeArgs) -> Result<(), String> {
             let listener = tokio::net::TcpListener::bind(address)
                 .await
                 .map_err(|error| format!("cannot listen on {address}: {error}"))?;
-            tracing::info!(%address, "HTTP server listening: MCP at /mcp/{{agent}}, REST under /api, health at /healthz");
+            tracing::info!(%address, "HTTP server listening: MCP at /mcp and /mcp/{{agent}}, REST under /api, health at /health and /healthz");
             axum::serve(listener, router)
                 .with_graceful_shutdown(shutdown_signal())
                 .await

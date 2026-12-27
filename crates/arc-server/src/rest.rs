@@ -87,7 +87,7 @@ struct HttpState {
     windows: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
 }
 
-/// Builds the HTTP router. Every route except `/healthz` requires a bearer token
+/// Builds the HTTP router. Every route except `/health` and `/healthz` requires a bearer token
 /// unless none are configured (loopback only, agent `anonymous`).
 pub fn router(app: Arc<App>, tokens: Arc<Tokens>, rate_limit_per_minute: u32) -> Router {
     let state = HttpState {
@@ -97,6 +97,7 @@ pub fn router(app: Arc<App>, tokens: Arc<Tokens>, rate_limit_per_minute: u32) ->
     };
     let auth = tokens.clone();
     let mut router = Router::new()
+        .route("/health", get(health))
         .route("/healthz", get(health))
         .route("/api/devices", get(list_devices))
         .route("/api/sessions", get(list_sessions).post(create_session))
@@ -149,6 +150,20 @@ pub fn router(app: Arc<App>, tokens: Arc<Tokens>, rate_limit_per_minute: u32) ->
         .route("/api/sessions/{id}/files", post(file_transfer))
         .route("/api/sessions/{id}/file_manage", post(file_manage))
         .layer(DefaultBodyLimit::max(MAX_BODY));
+    let default_mcp_agent = auth
+        .agents()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| ANONYMOUS_AGENT.to_string());
+    {
+        let (app, agent) = (app.clone(), default_mcp_agent);
+        let service = StreamableHttpService::new(
+            move || Ok(ArcMcp::for_http(app.clone(), Agent::new(agent.clone()))),
+            LocalSessionManager::default().into(),
+            StreamableHttpServerConfig::default(),
+        );
+        router = router.route_service("/mcp", service);
+    }
     for agent in auth.agents() {
         let path = format!("/mcp/{agent}");
         let (app, agent) = (app.clone(), agent.clone());
@@ -174,7 +189,7 @@ async fn gate(State(state): State<HttpState>, request: Request, next: Next) -> R
     let path = request.uri().path().to_string();
     // Every REST request counts, and so does every MCP message (a POST).
     let counted = path.starts_with("/api/")
-        || (path.starts_with("/mcp/") && request.method() == Method::POST);
+        || ((path == "/mcp" || path.starts_with("/mcp/")) && request.method() == Method::POST);
     if counted && let Some(retry_after) = over_limit(&state, &agent.name) {
         return ApiError::rate_limited(retry_after);
     }
@@ -232,7 +247,7 @@ async fn require_token(
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
-    if path == "/healthz" {
+    if path == "/healthz" || path == "/health" {
         return next.run(request).await;
     }
     let header = request

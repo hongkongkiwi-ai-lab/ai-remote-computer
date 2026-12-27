@@ -46,7 +46,10 @@ pub fn list_targets(http_endpoint: &str) -> Result<Vec<CdpTarget>> {
     } else {
         format!("http://{base}/json/list")
     };
-    let mut resp = ureq::get(&url)
+    let agent = arc_core::proxy::build_agent()
+        .map_err(|e| Error::Backend(format!("cdp proxy config failed: {e}")))?;
+    let mut resp = agent
+        .get(&url)
         .call()
         .map_err(|e| Error::Backend(format!("cdp list_targets failed ({url}): {e}")))?;
     let targets: Vec<CdpTarget> = resp

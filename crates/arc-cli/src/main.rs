@@ -22,6 +22,12 @@ struct Cli {
     /// Log level for stderr (trace, debug, info, warn, error).
     #[arg(long, global = true, default_value = "info")]
     log_level: String,
+    /// Outbound HTTP/HTTPS/SOCKS proxy URL (overrides MCP_PROXY, HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, SOCKS_PROXY).
+    #[arg(long, global = true, value_name = "URL")]
+    proxy: Option<String>,
+    /// Comma-separated hostnames/CIDRs bypassing the proxy (overrides NO_PROXY).
+    #[arg(long, global = true, value_name = "LIST")]
+    no_proxy: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -62,6 +68,7 @@ pub enum KeyCommand {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    arc_core::proxy::set_cli_overrides(cli.proxy.as_deref(), cli.no_proxy.as_deref());
     let filter = tracing_subscriber::EnvFilter::try_new(&cli.log_level)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     // stdout carries the MCP protocol in serve mode; logs always go to stderr.

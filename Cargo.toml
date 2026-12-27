@@ -63,7 +63,7 @@ tokio-util = "0.7"
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "std"] }
-ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
+ureq = { version = "3", default-features = false, features = ["json", "rustls", "socks-proxy"] }
 zeroize = "1"
 
 [workspace.lints.rust]
