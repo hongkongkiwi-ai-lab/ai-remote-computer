@@ -348,9 +348,10 @@ The workspace also provides clean-room protocol crates wired into `Protocol`:
 - **`winrm` (`arc-backend-winrm`)**: Windows Remote Management WS-Man HTTP/HTTPS
   SOAP client (default port `5985`/`5986`) for shell creation, command
   execution, base64 stream decoding, and cleanup. Supports synchronous
-  `terminal` calls directly via SOAP when no `ssh` companion is configured
-  (background `terminal_start`, `file_transfer`, and `file_manage` still
-  require SSH).
+  `terminal`, background `terminal_start`/`terminal_status`/`terminal_cancel`,
+  `file_transfer` (chunked base64 upload/download), and `file_manage`
+  (`list`/`stat`/`read`/`write`/`mkdir`/`remove`/`rename` via PowerShell
+  `-EncodedCommand`) directly over SOAP when no `ssh` companion is configured.
 - **`console` (`arc-backend-console`)**: VM and cloud console WebSocket ticket
   resolvers (default port `443`) for Proxmox VE, Apache Guacamole, VMware
   vSphere/ESXi WebMKS, and generic noVNC endpoints. Proxmox, vSphere, and noVNC

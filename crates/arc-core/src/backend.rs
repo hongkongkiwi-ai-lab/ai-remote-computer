@@ -58,6 +58,30 @@ pub struct BackendCommandOutput {
     pub duration_ms: u64,
 }
 
+/// File operation performed natively on a backend (e.g. WinRM) when no SSH companion is used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackendFileOp {
+    List,
+    Stat,
+    Read { max_bytes: usize },
+    Write { text: String },
+    Mkdir,
+    Remove,
+    Rename { to: String },
+}
+
+/// Result of a backend-native file operation; only the fields for that operation are set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendFileResult {
+    pub entries: Option<Vec<String>>,
+    pub kind: Option<String>,
+    pub size: Option<u64>,
+    pub text: Option<String>,
+    pub bytes: Option<u64>,
+    pub truncated: Option<bool>,
+    pub to: Option<String>,
+}
+
 /// Everything a backend needs to reach one remote display.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Endpoint {
@@ -187,6 +211,30 @@ pub trait SessionBackend: Send + Sync {
         Err(Error::Unsupported(
             "terminal",
             "this backend does not provide native command execution".into(),
+        ))
+    }
+
+    /// Uploads raw file bytes directly to `remote` on the backend (e.g. WinRM).
+    async fn file_upload(&self, _remote: &str, _bytes: &[u8]) -> Result<u64> {
+        Err(Error::Unsupported(
+            "file_transfer",
+            "this backend does not provide native file transfer".into(),
+        ))
+    }
+
+    /// Downloads raw file bytes directly from `remote` on the backend (e.g. WinRM).
+    async fn file_download(&self, _remote: &str, _max_bytes: u64) -> Result<Vec<u8>> {
+        Err(Error::Unsupported(
+            "file_transfer",
+            "this backend does not provide native file transfer".into(),
+        ))
+    }
+
+    /// Performs a file management operation directly on the backend (e.g. WinRM).
+    async fn file_manage(&self, _path: &str, _op: BackendFileOp) -> Result<BackendFileResult> {
+        Err(Error::Unsupported(
+            "file_manage",
+            "this backend does not provide native file management".into(),
         ))
     }
 

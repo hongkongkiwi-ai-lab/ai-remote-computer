@@ -7,9 +7,54 @@
 pub mod backend;
 pub use backend::{WinrmBackend, WinrmFactory};
 
+use arc_core::backend::{BackendFileOp, BackendFileResult};
 use arc_core::error::{Error, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+
+/// Raw bytes per chunk for chunked WinRM base64 uploads.
+/// Keeps the UTF-16LE `-EncodedCommand` line well under `cmd.exe`'s 8191-char limit.
+pub const UPLOAD_CHUNK_BYTES: usize = 1536;
+/// Raw bytes per chunk for chunked WinRM base64 downloads.
+pub const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
+/// Largest text accepted by WinRM `file_manage(Write)`, matching SSH.
+pub const MAX_WRITE_BYTES: usize = 256 * 1024;
+
+/// Single-quotes a string for PowerShell literal use (doubling embedded `'`).
+pub fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Encodes a PowerShell script as a `-EncodedCommand` command line (UTF-16LE base64).
+pub fn ps_encoded_command(script: &str) -> String {
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(utf16);
+    format!("powershell -NoProfile -NonInteractive -EncodedCommand {b64}")
+}
+
+fn check_winrm_path(path: &str) -> Result<()> {
+    if path.trim().is_empty() {
+        return Err(Error::InvalidArgument(
+            "remote path must not be empty".into(),
+        ));
+    }
+    if path.contains('\0') {
+        return Err(Error::InvalidArgument("remote path contains NUL".into()));
+    }
+    Ok(())
+}
+
+fn winrm_file_error(action: &str, out: &WinrmOutput) -> Error {
+    let detail = if !out.stderr.trim().is_empty() {
+        out.stderr.trim()
+    } else {
+        out.stdout.trim()
+    };
+    Error::Backend(format!(
+        "winrm {action} exited with code {}: {detail}",
+        out.exit_code
+    ))
+}
 
 /// Output returned by a completed WinRM command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +412,193 @@ impl WinrmClient {
             duration_ms: started.elapsed().as_millis() as u64,
         })
     }
+
+    fn run_ps(&self, action: &str, script: &str) -> Result<WinrmOutput> {
+        let cmd = ps_encoded_command(script);
+        let out = self.run_command(&cmd)?;
+        if out.exit_code != 0 {
+            return Err(winrm_file_error(action, &out));
+        }
+        Ok(out)
+    }
+
+    /// Uploads raw bytes to `remote` via chunked PowerShell base64 writes.
+    pub fn upload_bytes(&self, remote: &str, bytes: &[u8]) -> Result<u64> {
+        check_winrm_path(remote)?;
+        let qpath = ps_quote(remote);
+        let chunks: Vec<&[u8]> = if bytes.is_empty() {
+            vec![&[]]
+        } else {
+            bytes.chunks(UPLOAD_CHUNK_BYTES).collect()
+        };
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+            let script = if idx == 0 {
+                format!(
+                    "$ErrorActionPreference='Stop';$p={qpath};$d=[System.IO.Path]::GetDirectoryName($p);if($d -and -not (Test-Path -LiteralPath $d)){{New-Item -ItemType Directory -Path $d -Force|Out-Null}};$b=[Convert]::FromBase64String('{b64}');[System.IO.File]::WriteAllBytes($p,$b)"
+                )
+            } else {
+                format!(
+                    "$ErrorActionPreference='Stop';$b=[Convert]::FromBase64String('{b64}');$fs=[System.IO.File]::Open({qpath},[System.IO.FileMode]::Append,[System.IO.FileAccess]::Write);try{{$fs.Write($b,0,$b.Length)}}finally{{$fs.Dispose()}}"
+                )
+            };
+            self.run_ps("upload", &script)?;
+        }
+        Ok(bytes.len() as u64)
+    }
+
+    /// Downloads raw bytes from `remote` via chunked PowerShell base64 reads,
+    /// refusing files larger than `max_bytes`.
+    pub fn download_bytes(&self, remote: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        check_winrm_path(remote)?;
+        let qpath = ps_quote(remote);
+        let size_script = format!(
+            "$ErrorActionPreference='Stop';$i=Get-Item -LiteralPath {qpath} -Force;if($i.PSIsContainer){{throw 'path is a directory'}};[Console]::Out.Write([int64]$i.Length)"
+        );
+        let size_out = self.run_ps("download stat", &size_script)?;
+        let size: u64 = size_out
+            .stdout
+            .trim()
+            .parse()
+            .map_err(|e| Error::Protocol(format!("invalid winrm file size: {e}")))?;
+        if size > max_bytes {
+            return Err(Error::InvalidArgument(format!(
+                "the file is larger than {max_bytes} bytes and was not kept"
+            )));
+        }
+        let mut out = Vec::with_capacity(size.min(DOWNLOAD_CHUNK_BYTES as u64) as usize);
+        let mut offset = 0u64;
+        while offset < size {
+            let to_read = (size - offset).min(DOWNLOAD_CHUNK_BYTES as u64);
+            let chunk_script = format!(
+                "$ErrorActionPreference='Stop';$fs=[System.IO.File]::OpenRead({qpath});try{{$fs.Seek({offset},[System.IO.SeekOrigin]::Begin)|Out-Null;$buf=New-Object byte[] {to_read};$n=$fs.Read($buf,0,$buf.Length);[Console]::Out.Write([Convert]::ToBase64String($buf,0,$n))}}finally{{$fs.Dispose()}}"
+            );
+            let chunk_out = self.run_ps("download chunk", &chunk_script)?;
+            let b64 = chunk_out.stdout.trim();
+            if b64.is_empty() {
+                break;
+            }
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| Error::Protocol(format!("invalid winrm download base64: {e}")))?;
+            if decoded.is_empty() {
+                break;
+            }
+            if (out.len() as u64).saturating_add(decoded.len() as u64) > max_bytes {
+                return Err(Error::InvalidArgument(format!(
+                    "the download passed {max_bytes} bytes and was stopped"
+                )));
+            }
+            offset = offset.saturating_add(decoded.len() as u64);
+            out.extend_from_slice(&decoded);
+        }
+        Ok(out)
+    }
+
+    /// Performs a file management operation natively over WinRM SOAP + PowerShell.
+    pub fn file_manage(&self, path: &str, op: BackendFileOp) -> Result<BackendFileResult> {
+        check_winrm_path(path)?;
+        let qpath = ps_quote(path);
+        match op {
+            BackendFileOp::List => {
+                let script = format!(
+                    "$ErrorActionPreference='Stop';$items=@(Get-ChildItem -LiteralPath {qpath} -Force|Select-Object -ExpandProperty Name);$trunc=$items.Count -gt 1000;if($trunc){{$items=$items[0..999]}};[Console]::Out.Write((@{{entries=$items;truncated=$trunc}}|ConvertTo-Json -Compress -Depth 2))"
+                );
+                let out = self.run_ps("list", &script)?;
+                #[derive(Deserialize)]
+                struct ListResp {
+                    entries: Vec<String>,
+                    truncated: bool,
+                }
+                let parsed: ListResp = serde_json::from_str(out.stdout.trim())
+                    .map_err(|e| Error::Protocol(format!("invalid winrm list JSON: {e}")))?;
+                Ok(BackendFileResult {
+                    entries: Some(parsed.entries),
+                    truncated: Some(parsed.truncated),
+                    ..BackendFileResult::default()
+                })
+            }
+            BackendFileOp::Stat => {
+                let script = format!(
+                    "$ErrorActionPreference='Stop';$i=Get-Item -LiteralPath {qpath} -Force;$k=if($i.LinkType -eq 'SymbolicLink'){{'symlink'}}elseif($i.PSIsContainer){{'directory'}}else{{'file'}};$s=if($i.PSIsContainer){{$null}}else{{[int64]$i.Length}};[Console]::Out.Write((@{{kind=$k;size=$s}}|ConvertTo-Json -Compress))"
+                );
+                let out = self.run_ps("stat", &script)?;
+                #[derive(Deserialize)]
+                struct StatResp {
+                    kind: String,
+                    size: Option<u64>,
+                }
+                let parsed: StatResp = serde_json::from_str(out.stdout.trim())
+                    .map_err(|e| Error::Protocol(format!("invalid winrm stat JSON: {e}")))?;
+                Ok(BackendFileResult {
+                    kind: Some(parsed.kind),
+                    size: parsed.size,
+                    ..BackendFileResult::default()
+                })
+            }
+            BackendFileOp::Read { max_bytes } => {
+                let script = format!(
+                    "$ErrorActionPreference='Stop';$i=Get-Item -LiteralPath {qpath} -Force;if($i.PSIsContainer){{throw 'path is a directory'}};$max=[int64]{max_bytes};$fs=[System.IO.File]::OpenRead($i.FullName);try{{$buf=New-Object byte[] ([Math]::Min($max,$fs.Length));$n=$fs.Read($buf,0,$buf.Length)}}finally{{$fs.Dispose()}};$trunc=$fs.Length -gt $max;[Console]::Out.Write((@{{b64=[Convert]::ToBase64String($buf,0,$n);bytes=[int64]$n;truncated=$trunc}}|ConvertTo-Json -Compress))"
+                );
+                let out = self.run_ps("read", &script)?;
+                #[derive(Deserialize)]
+                struct ReadResp {
+                    b64: String,
+                    bytes: u64,
+                    truncated: bool,
+                }
+                let parsed: ReadResp = serde_json::from_str(out.stdout.trim())
+                    .map_err(|e| Error::Protocol(format!("invalid winrm read JSON: {e}")))?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(parsed.b64.trim())
+                    .map_err(|e| Error::Protocol(format!("invalid winrm read base64: {e}")))?;
+                Ok(BackendFileResult {
+                    text: Some(String::from_utf8_lossy(&bytes).into_owned()),
+                    bytes: Some(parsed.bytes),
+                    truncated: Some(parsed.truncated),
+                    ..BackendFileResult::default()
+                })
+            }
+            BackendFileOp::Write { text } => {
+                if text.len() > MAX_WRITE_BYTES {
+                    return Err(Error::InvalidArgument(format!(
+                        "write text exceeds {MAX_WRITE_BYTES} bytes"
+                    )));
+                }
+                let written = self.upload_bytes(path, text.as_bytes())?;
+                Ok(BackendFileResult {
+                    bytes: Some(written),
+                    ..BackendFileResult::default()
+                })
+            }
+            BackendFileOp::Mkdir => {
+                let script = format!(
+                    "$ErrorActionPreference='Stop';New-Item -ItemType Directory -Path {qpath} -Force|Out-Null"
+                );
+                self.run_ps("mkdir", &script)?;
+                Ok(BackendFileResult::default())
+            }
+            BackendFileOp::Remove => {
+                let script = format!(
+                    "$ErrorActionPreference='Stop';Remove-Item -LiteralPath {qpath} -Recurse -Force"
+                );
+                self.run_ps("remove", &script)?;
+                Ok(BackendFileResult::default())
+            }
+            BackendFileOp::Rename { to } => {
+                check_winrm_path(&to)?;
+                let qto = ps_quote(&to);
+                let script = format!(
+                    "$ErrorActionPreference='Stop';Move-Item -LiteralPath {qpath} -Destination {qto} -Force"
+                );
+                self.run_ps("rename", &script)?;
+                Ok(BackendFileResult {
+                    to: Some(to),
+                    ..BackendFileResult::default()
+                })
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -416,5 +648,242 @@ mod tests {
         let (out, trunc) = truncate_utf8("abc".into(), 10);
         assert_eq!(out, "abc");
         assert!(!trunc);
+    }
+
+    #[test]
+    fn ps_quote_and_encoded_command_round_trip() {
+        assert_eq!(ps_quote("C:\\it's\\a.txt"), "'C:\\it''s\\a.txt'");
+        let cmd = ps_encoded_command("echo 'hi'");
+        let b64 = cmd
+            .strip_prefix("powershell -NoProfile -NonInteractive -EncodedCommand ")
+            .unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let u16s: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&u16s).unwrap(), "echo 'hi'");
+    }
+
+    fn decode_ps_command(soap_body: &str) -> String {
+        let cmd = extract_tag_text(soap_body, "Command").unwrap();
+        let b64 = cmd
+            .strip_prefix("powershell -NoProfile -NonInteractive -EncodedCommand ")
+            .unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let u16s: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16(&u16s).unwrap()
+    }
+
+    fn mock_wsman_server<F>(handler: F) -> (String, std::thread::JoinHandle<Vec<String>>)
+    where
+        F: Fn(&str) -> (String, String, i32) + Send + 'static,
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}/wsman");
+        let handle = std::thread::spawn(move || {
+            let mut scripts = Vec::new();
+            listener.set_nonblocking(false).unwrap();
+            let mut last_result = (String::new(), String::new(), 0);
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => return scripts,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let content_len: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = String::from_utf8_lossy(&buf[header_end..]).to_string();
+                let resp_xml = if body.contains("/transfer/Create") {
+                    r#"<env:Envelope><env:Body><rsp:Shell><rsp:ShellId>S1</rsp:ShellId></rsp:Shell></env:Body></env:Envelope>"#.to_string()
+                } else if body.contains("/shell/Command") {
+                    let script = decode_ps_command(&body);
+                    if script == "__STOP__" {
+                        break;
+                    }
+                    last_result = handler(&script);
+                    scripts.push(script);
+                    r#"<env:Envelope><env:Body><rsp:CommandResponse><rsp:CommandId>C1</rsp:CommandId></rsp:CommandResponse></env:Body></env:Envelope>"#.to_string()
+                } else if body.contains("/shell/Receive") {
+                    let out_b64 = base64::engine::general_purpose::STANDARD.encode(&last_result.0);
+                    let err_b64 = base64::engine::general_purpose::STANDARD.encode(&last_result.1);
+                    let code = last_result.2;
+                    format!(
+                        r#"<env:Envelope><env:Body><rsp:ReceiveResponse><rsp:Stream Name="stdout" CommandId="C1">{out_b64}</rsp:Stream><rsp:Stream Name="stderr" CommandId="C1">{err_b64}</rsp:Stream><rsp:CommandState State="Done"><rsp:ExitCode>{code}</rsp:ExitCode></rsp:CommandState></rsp:ReceiveResponse></env:Body></env:Envelope>"#
+                    )
+                } else {
+                    r#"<env:Envelope><env:Body/></env:Envelope>"#.to_string()
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_xml}",
+                    resp_xml.len()
+                );
+                let _ = stream.write_all(http.as_bytes());
+                let _ = stream.flush();
+            }
+            scripts
+        });
+        (endpoint, handle)
+    }
+
+    fn stop_mock_server(endpoint: &str) {
+        let client = WinrmClient::new(WinrmConfig {
+            endpoint: endpoint.to_string(),
+            username: "u".into(),
+            password: "p".into(),
+            timeout_secs: 5,
+        });
+        let _ = client.run_command(&ps_encoded_command("__STOP__"));
+    }
+
+    #[test]
+    fn upload_bytes_chunks_large_payload_and_creates_parent() {
+        let (endpoint, server) = mock_wsman_server(|_| (String::new(), String::new(), 0));
+        let client = WinrmClient::new(WinrmConfig {
+            endpoint: endpoint.clone(),
+            username: "u".into(),
+            password: "p".into(),
+            timeout_secs: 5,
+        });
+        let payload = vec![b'A'; UPLOAD_CHUNK_BYTES + 100];
+        let written = client.upload_bytes("C:\\it's\\out.bin", &payload).unwrap();
+        assert_eq!(written, payload.len() as u64);
+        stop_mock_server(&endpoint);
+        let scripts = server.join().unwrap();
+        assert_eq!(scripts.len(), 2);
+        assert!(scripts[0].contains("WriteAllBytes"));
+        assert!(scripts[0].contains("'C:\\it''s\\out.bin'"));
+        assert!(scripts[1].contains("FileMode]::Append"));
+    }
+
+    #[test]
+    fn download_bytes_enforces_limit_and_reassembles_chunks() {
+        let data = b"hello winrm download!".to_vec();
+        let data_clone = data.clone();
+        let (endpoint, server) = mock_wsman_server(move |script| {
+            if script.contains("[int64]$i.Length") {
+                (data_clone.len().to_string(), String::new(), 0)
+            } else {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&data_clone);
+                (b64, String::new(), 0)
+            }
+        });
+        let client = WinrmClient::new(WinrmConfig {
+            endpoint: endpoint.clone(),
+            username: "u".into(),
+            password: "p".into(),
+            timeout_secs: 5,
+        });
+        let err = client.download_bytes("C:\\a.bin", 5).err().unwrap();
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+        let got = client.download_bytes("C:\\a.bin", 100).unwrap();
+        assert_eq!(got, data);
+        stop_mock_server(&endpoint);
+        let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn file_manage_parses_all_actions() {
+        let content_b64 = base64::engine::general_purpose::STANDARD.encode("abc");
+        let (endpoint, server) = mock_wsman_server(move |script| {
+            if script.contains("Get-ChildItem") {
+                (
+                    r#"{"entries":["a.txt","dir"],"truncated":false}"#.into(),
+                    String::new(),
+                    0,
+                )
+            } else if script.contains("SymbolicLink") {
+                (r#"{"kind":"file","size":3}"#.into(), String::new(), 0)
+            } else if script.contains("$buf=New-Object") {
+                (
+                    format!(r#"{{"b64":"{content_b64}","bytes":3,"truncated":false}}"#),
+                    String::new(),
+                    0,
+                )
+            } else {
+                (String::new(), String::new(), 0)
+            }
+        });
+        let client = WinrmClient::new(WinrmConfig {
+            endpoint: endpoint.clone(),
+            username: "u".into(),
+            password: "p".into(),
+            timeout_secs: 5,
+        });
+        let list = client.file_manage("C:\\d", BackendFileOp::List).unwrap();
+        assert_eq!(list.entries.unwrap(), vec!["a.txt", "dir"]);
+        assert_eq!(list.truncated, Some(false));
+
+        let stat = client
+            .file_manage("C:\\a.txt", BackendFileOp::Stat)
+            .unwrap();
+        assert_eq!(stat.kind.as_deref(), Some("file"));
+        assert_eq!(stat.size, Some(3));
+
+        let read = client
+            .file_manage("C:\\a.txt", BackendFileOp::Read { max_bytes: 16 })
+            .unwrap();
+        assert_eq!(read.text.as_deref(), Some("abc"));
+        assert_eq!(read.bytes, Some(3));
+        assert_eq!(read.truncated, Some(false));
+
+        let write = client
+            .file_manage("C:\\a.txt", BackendFileOp::Write { text: "hi".into() })
+            .unwrap();
+        assert_eq!(write.bytes, Some(2));
+
+        client.file_manage("C:\\new", BackendFileOp::Mkdir).unwrap();
+        client
+            .file_manage("C:\\new", BackendFileOp::Remove)
+            .unwrap();
+        let ren = client
+            .file_manage(
+                "C:\\a.txt",
+                BackendFileOp::Rename {
+                    to: "C:\\b.txt".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(ren.to.as_deref(), Some("C:\\b.txt"));
+
+        stop_mock_server(&endpoint);
+        let _ = server.join().unwrap();
     }
 }
