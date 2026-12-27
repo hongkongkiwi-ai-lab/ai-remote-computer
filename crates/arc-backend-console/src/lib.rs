@@ -96,7 +96,12 @@ pub fn resolve_proxmox_qemu(
     let mut resp = ureq::post(&url)
         .header("Authorization", &format!("PVEAPIToken={api_token}"))
         .send_form([("websocket", "1")])
-        .map_err(|e| Error::Backend(format!("proxmox vncproxy failed: {e}")))?;
+        .map_err(|e| {
+            Error::Backend(format!(
+                "proxmox vncproxy failed: {}",
+                arc_core::redact_secrets(&e.to_string())
+            ))
+        })?;
     let json: Value = resp
         .body_mut()
         .read_json()

@@ -25,6 +25,11 @@
 //! POST   /api/sessions/{id}/terminal         {"command": "uptime"}          (device with `ssh`)
 //! POST   /api/sessions/{id}/jobs             {"command": "long-job"}       background SSH job
 //! GET|DELETE /api/sessions/{id}/jobs/{job_id}  poll or cancel it
+//! GET    /api/sessions/{id}/jobs/{job_id}/events  SSE stream until job completes
+//! POST   /api/sessions/{id}/dom/query        {"selector": "button"}           (CDP)
+//! GET    /api/sessions/{id}/dom/ax           accessibility / DOM snapshot     (CDP)
+//! POST   /api/sessions/{id}/dom/navigate     {"url": "https://..."}           (CDP)
+//! POST   /api/sessions/{id}/dom/eval         {"expression": "1+1"}            (CDP)
 //! POST   /api/sessions/{id}/files            {"direction": "download", "remote": "/etc/hosts", "local": "hosts"}
 //! POST   /api/sessions/{id}/file_manage      {"action": "list", "path": "/etc"}
 //! ANY    /mcp/{agent}                        MCP Streamable HTTP, token must belong to {agent}
@@ -44,6 +49,7 @@ use arc_store::DeviceSummary;
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{Method, StatusCode, Uri, header};
 use axum::middleware::Next;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json as AxumJson, Router};
@@ -132,6 +138,14 @@ pub fn router(app: Arc<App>, tokens: Arc<Tokens>, rate_limit_per_minute: u32) ->
             "/api/sessions/{id}/jobs/{job_id}",
             get(terminal_status).delete(terminal_cancel),
         )
+        .route(
+            "/api/sessions/{id}/jobs/{job_id}/events",
+            get(terminal_events),
+        )
+        .route("/api/sessions/{id}/dom/query", post(dom_query))
+        .route("/api/sessions/{id}/dom/ax", get(dom_ax))
+        .route("/api/sessions/{id}/dom/navigate", post(dom_navigate))
+        .route("/api/sessions/{id}/dom/eval", post(dom_eval))
         .route("/api/sessions/{id}/files", post(file_transfer))
         .route("/api/sessions/{id}/file_manage", post(file_manage))
         .layer(DefaultBodyLimit::max(MAX_BODY));
@@ -990,6 +1004,7 @@ async fn live_view(
   header {{ display: flex; gap: 12px; align-items: center; padding: 10px 14px; background: #1d1f24; border-bottom: 1px solid #333; }}
   button {{ padding: 6px 12px; border-radius: 6px; border: 1px solid #555; background: #2c313a; color: #eee; cursor: pointer; }}
   button:hover {{ background: #3b4252; }}
+  #token {{ padding: 5px 8px; border-radius: 6px; border: 1px solid #555; background: #111; color: #eee; width: 180px; font-size: 12px; }}
   #status {{ margin-left: auto; font-size: 13px; color: #bbb; }}
   #stage {{ padding: 12px; display: flex; justify-content: center; }}
   img {{ max-width: 100%; height: auto; border: 1px solid #333; background: #000; }}
@@ -998,6 +1013,7 @@ async fn live_view(
 <body>
 <header>
   <strong>{safe_id}</strong>
+  <input id="token" type="password" placeholder="Bearer token (optional)" aria-label="Bearer token">
   <button id="pause">Pause (handoff)</button>
   <button id="resume">Resume</button>
   <span id="status">Loading…</span>
@@ -1007,7 +1023,15 @@ async fn live_view(
 const sessionId = encodeURIComponent({js_id});
 const statusEl = document.getElementById('status');
 const imgEl = document.getElementById('screen');
+const tokenEl = document.getElementById('token');
 let token = localStorage.getItem('arc_token') || '';
+tokenEl.value = token;
+tokenEl.onchange = () => {{
+  token = tokenEl.value.trim();
+  if (token) localStorage.setItem('arc_token', token);
+  else localStorage.removeItem('arc_token');
+  refresh();
+}};
 function headers() {{
   return token ? {{ Authorization: 'Bearer ' + token }} : {{}};
 }}
@@ -1207,6 +1231,107 @@ async fn terminal_cancel(
     Path((id, job_id)): Path<(String, String)>,
 ) -> Result<AxumJson<TerminalJobReport>, ApiError> {
     Ok(AxumJson(state.app.terminal_cancel(&agent, &id, &job_id)?))
+}
+
+async fn terminal_events(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path((id, job_id)): Path<(String, String)>,
+) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError>
+{
+    // Validate access up front so invalid ids/sessions return HTTP 404/403 immediately.
+    let initial = state.app.terminal_status(&agent, &id, &job_id)?;
+    let stream = futures_util::stream::unfold(
+        (state.app.clone(), agent, id, job_id, Some(initial), false),
+        |(app, agent, id, job_id, first, done)| async move {
+            if done {
+                return None;
+            }
+            let report = match first {
+                Some(r) => r,
+                None => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    match app.terminal_status(&agent, &id, &job_id) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let evt = Event::default().event("error").data(
+                                json!({ "error": arc_core::redact_secrets(&e.to_string()) })
+                                    .to_string(),
+                            );
+                            return Some((Ok(evt), (app, agent, id, job_id, None, true)));
+                        }
+                    }
+                }
+            };
+            let finished = !report.running;
+            let event_name = if finished { "done" } else { "progress" };
+            let data = serde_json::to_string(&report).unwrap_or_else(|_| "{}".into());
+            let evt = Event::default().event(event_name).data(data);
+            Some((Ok(evt), (app, agent, id, job_id, None, finished)))
+        },
+    );
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DomQueryBody {
+    pub selector: String,
+}
+
+async fn dom_query(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    AxumJson(body): AxumJson<DomQueryBody>,
+) -> Result<AxumJson<Value>, ApiError> {
+    Ok(AxumJson(
+        state.app.dom_query(&agent, &id, &body.selector).await?,
+    ))
+}
+
+async fn dom_ax(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+) -> Result<AxumJson<Vec<arc_core::backend::DomNode>>, ApiError> {
+    Ok(AxumJson(state.app.ax_snapshot(&agent, &id).await?))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DomNavigateBody {
+    pub url: String,
+}
+
+async fn dom_navigate(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    AxumJson(body): AxumJson<DomNavigateBody>,
+) -> Result<AxumJson<Value>, ApiError> {
+    Ok(AxumJson(
+        state.app.dom_navigate(&agent, &id, &body.url).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DomEvalBody {
+    pub expression: String,
+    #[serde(default)]
+    pub await_promise: bool,
+}
+
+async fn dom_eval(
+    Extension(agent): Extension<Agent>,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    AxumJson(body): AxumJson<DomEvalBody>,
+) -> Result<AxumJson<Value>, ApiError> {
+    Ok(AxumJson(
+        state
+            .app
+            .dom_eval(&agent, &id, &body.expression, body.await_promise)
+            .await?,
+    ))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

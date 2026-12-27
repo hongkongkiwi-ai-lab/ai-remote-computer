@@ -303,6 +303,26 @@ impl SessionBackend for CdpBackend {
         ))
     }
 
+    async fn dom_query(&self, selector: &str) -> Result<serde_json::Value> {
+        let client = self.active_client().await?;
+        client.query_selector_all(selector).await
+    }
+
+    async fn ax_snapshot(&self) -> Result<Vec<arc_core::DomNode>> {
+        let client = self.active_client().await?;
+        client.accessibility_snapshot().await
+    }
+
+    async fn dom_navigate(&self, url: &str) -> Result<serde_json::Value> {
+        let client = self.active_client().await?;
+        client.navigate(url).await
+    }
+
+    async fn dom_eval(&self, expression: &str, await_promise: bool) -> Result<serde_json::Value> {
+        let client = self.active_client().await?;
+        client.evaluate(expression, await_promise).await
+    }
+
     async fn disconnect(&self) {
         *self.client.lock().await = None;
         let _ = self.closed_tx.send_if_modified(|slot| {

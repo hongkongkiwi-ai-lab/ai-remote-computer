@@ -313,10 +313,13 @@ pub(crate) async fn connect(cfg: &WsConfig, tls_settings: Settings) -> Result<Ws
         MaybeTls::Plain(tcp)
     };
 
-    let mut req =
-        cfg.url.as_str().into_client_request().map_err(|e| {
-            Error::InvalidArgument(format!("invalid WebSocket URL {:?}: {e}", cfg.url))
-        })?;
+    let mut req = cfg.url.as_str().into_client_request().map_err(|e| {
+        Error::InvalidArgument(format!(
+            "invalid WebSocket URL {:?}: {}",
+            arc_core::redact_secrets(&cfg.url),
+            arc_core::redact_secrets(&e.to_string())
+        ))
+    })?;
     req.headers_mut().insert(
         SEC_WEBSOCKET_PROTOCOL,
         "binary"
@@ -332,7 +335,12 @@ pub(crate) async fn connect(cfg: &WsConfig, tls_settings: Settings) -> Result<Ws
 
     let (ws, _resp) = tokio_tungstenite::client_async(req, transport)
         .await
-        .map_err(|e| Error::ConnectionClosed(format!("WebSocket upgrade failed: {e}")))?;
+        .map_err(|e| {
+            Error::ConnectionClosed(format!(
+                "WebSocket upgrade failed: {}",
+                arc_core::redact_secrets(&e.to_string())
+            ))
+        })?;
     Ok(WsStream {
         inner: ws,
         read_buf: Vec::new(),

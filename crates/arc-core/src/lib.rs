@@ -16,8 +16,8 @@ pub mod secret;
 pub mod session;
 
 pub use backend::{
-    BackendCapabilities, BackendFactory, BackendRegistry, ClipboardOp, DisplayInfo, Endpoint,
-    SessionBackend,
+    BackendCapabilities, BackendFactory, BackendRegistry, ClipboardOp, DisplayInfo, DomNode,
+    Endpoint, SessionBackend,
 };
 pub use error::{Error, Result};
 pub use frame::Frame;
@@ -26,7 +26,7 @@ pub use input::{
     PressedState,
 };
 pub use protocol::Protocol;
-pub use secret::SecretString;
+pub use secret::{SecretString, redact_secrets};
 pub use session::{
     Capture, CapturedImage, ChangedRegion, FrameInfo, GridSpec, ImageFormat, ImageMap,
     InputOutcome, ScreenshotOptions, SessionHandle, SessionManager, SessionState, SessionSummary,

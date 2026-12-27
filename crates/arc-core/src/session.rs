@@ -1097,6 +1097,34 @@ impl SessionHandle {
         self.backend.file_manage(path, op).await
     }
 
+    /// Queries DOM elements matching a CSS selector (e.g. CDP).
+    pub async fn dom_query(&self, selector: &str) -> Result<serde_json::Value> {
+        self.require_connected()?;
+        self.backend.dom_query(selector).await
+    }
+
+    /// Captures a simplified accessibility / DOM tree snapshot (e.g. CDP).
+    pub async fn ax_snapshot(&self) -> Result<Vec<crate::backend::DomNode>> {
+        self.require_connected()?;
+        self.backend.ax_snapshot().await
+    }
+
+    /// Navigates the active page to a URL (e.g. CDP).
+    pub async fn dom_navigate(&self, url: &str) -> Result<serde_json::Value> {
+        self.require_connected()?;
+        self.backend.dom_navigate(url).await
+    }
+
+    /// Evaluates a JavaScript expression in the active page context (e.g. CDP).
+    pub async fn dom_eval(
+        &self,
+        expression: &str,
+        await_promise: bool,
+    ) -> Result<serde_json::Value> {
+        self.require_connected()?;
+        self.backend.dom_eval(expression, await_promise).await
+    }
+
     fn not_connected(&self) -> Error {
         Error::NotConnected(self.state().label().to_string())
     }
