@@ -13,9 +13,18 @@ use clap::{Args, Subcommand};
 #[derive(Args)]
 pub struct ServeArgs {
     /// Bind the HTTP/REST server and the Streamable HTTP MCP endpoints here, e.g. 127.0.0.1:8787.
-    #[arg(long, value_name = "ADDR")]
+    #[arg(long, value_name = "ADDR", conflicts_with_all = ["host", "port"])]
     pub http: Option<SocketAddr>,
-    /// Agent name for the stdio MCP session (used by the policy).
+    /// Host IP to bind for Streamable HTTP MCP and REST mode (e.g. 127.0.0.1 or 0.0.0.0).
+    #[arg(long, value_name = "HOST")]
+    pub host: Option<String>,
+    /// Port to bind for Streamable HTTP MCP and REST mode (default: 8787 when --host is set).
+    #[arg(long, value_name = "PORT")]
+    pub port: Option<u16>,
+    /// Optional HTTP bearer API key for the default agent (at least 16 characters; also reads MCP_API_KEY).
+    #[arg(long, env = "MCP_API_KEY", value_name = "SECRET")]
+    pub api_key: Option<String>,
+    /// Agent name for the stdio MCP session and `--api-key` HTTP token (used by the policy).
     #[arg(long, default_value = "stdio", value_name = "NAME")]
     pub agent: String,
     /// HTTP bearer token as `agent=secret` (repeatable; at least 16 characters).
@@ -48,6 +57,30 @@ pub struct ServeArgs {
     /// Do not use OCR, even when tesseract is installed.
     #[arg(long)]
     pub no_ocr: bool,
+}
+
+impl ServeArgs {
+    /// Resolves the HTTP listen address from `--http` or `--host`/`--port`.
+    /// Returns `Ok(None)` when none of those flags were provided (stdio mode).
+    pub fn resolve_http_addr(&self) -> Result<Option<SocketAddr>, String> {
+        if let Some(addr) = self.http {
+            return Ok(Some(addr));
+        }
+        if self.host.is_none() && self.port.is_none() {
+            return Ok(None);
+        }
+        let host = self.host.as_deref().unwrap_or("127.0.0.1");
+        let port = self.port.unwrap_or(8787);
+        let addr_str = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        addr_str
+            .parse::<SocketAddr>()
+            .map(Some)
+            .map_err(|error| format!("invalid --host/--port ({addr_str}): {error}"))
+    }
 }
 
 #[derive(Subcommand)]

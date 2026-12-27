@@ -103,8 +103,16 @@ docker run --rm -p 127.0.0.1:8787:8787 -v "$PWD/arc-config:/config" \
   ghcr.io/hongkongkiwi-ai-lab/ai-remote-computer:latest
 ```
 
+On macOS with Apple's `container` CLI:
+
+```sh
+container run --rm -p 127.0.0.1:8787:8787 -v "$PWD/arc-config:/config" \
+  ghcr.io/hongkongkiwi-ai-lab/ai-remote-computer:latest
+```
+
 The listener inside the container is not loopback, so it fails fast when no
-tokens are configured.
+tokens are configured. You can also pass `-e MCP_API_KEY=change-me-16-chars-min`
+instead of (or alongside) `[[tokens]]` in `config.toml`.
 
 ### From source
 
@@ -182,10 +190,14 @@ It reads `ARC_CONFIG_DIR` and the master key like `arc`, works over SSH without 
 
 ```sh
 arc serve --http 127.0.0.1:8787 --token claude=change-me-16-chars-min
+# Equivalent using --host / --port and --api-key (or MCP_API_KEY):
+arc serve --host 127.0.0.1 --port 8787 --agent claude --api-key change-me-16-chars-min
 ```
 
-- MCP endpoint per agent: `http://127.0.0.1:8787/mcp/claude` with header
+- MCP endpoints: `http://127.0.0.1:8787/mcp` (default agent) and
+  `http://127.0.0.1:8787/mcp/claude` (per agent), with header
   `Authorization: Bearer change-me-16-chars-min`.
+- Health endpoints (unauthenticated): `GET /health` and `GET /healthz`.
 - REST under `/api` with the same tokens:
 
 ```sh
@@ -199,8 +211,31 @@ curl -s -X POST -H "Authorization: Bearer change-me-16-chars-min" -H 'content-ty
      localhost:8787/api/sessions/<id>/input
 ```
 
-Without `--token` the server only listens on loopback and treats every request
-as the agent `anonymous`. Non-loopback binds without tokens are refused.
+Without `--token` or `--api-key` (`MCP_API_KEY`) the server only listens on
+loopback and treats every request as the agent `anonymous`. Non-loopback binds
+without tokens are refused.
+
+### Proxy support
+
+Outbound HTTP requests (CDP discovery, Proxmox VE console tickets, WinRM SOAP,
+and HTTP approval webhooks) support HTTP, HTTPS, and SOCKS proxies (`http://`,
+`https://`, `socks5://`, `socks5h://`, `socks4://`, `socks4a://`):
+
+- Global CLI flags: `--proxy <URL>` and `--no-proxy <LIST>` (comma-separated
+  hostnames or CIDRs).
+- Environment variables (matched case-insensitively, in precedence order):
+  `MCP_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `SOCKS_PROXY`, and
+  `NO_PROXY`. Set `MCP_PROXY_INSECURE=1` (or `true`/`yes`) to skip TLS
+  verification for MITM/corporate proxies.
+- Precedence and warnings: `--proxy` overrides all proxy environment variables,
+  and `--no-proxy` overrides `NO_PROXY`/`no_proxy`. When both a CLI flag and a
+  matching environment variable are set, `arc` writes a warning with redacted
+  proxy credentials to `stderr` (never `stdout`, keeping MCP stdio JSON-RPC
+  framing intact).
+
+```sh
+arc --proxy socks5h://127.0.0.1:1080 --no-proxy localhost,127.0.0.1 serve --agent claude
+```
 
 ## MCP tools
 

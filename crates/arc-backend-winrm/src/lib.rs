@@ -327,23 +327,20 @@ impl WinrmClient {
     }
 
     fn post_soap(&self, body: &str, timeout: Option<std::time::Duration>) -> Result<String> {
-        let mut resp = if let Some(timeout) = timeout {
-            let agent: ureq::Agent = ureq::Agent::config_builder()
-                .timeout_global(Some(timeout))
-                .build()
-                .into();
-            agent
-                .post(&self.config.endpoint)
-                .header("Content-Type", "application/soap+xml;charset=UTF-8")
-                .header("Authorization", &self.config.auth_header())
-                .send(body)
-        } else {
-            ureq::post(&self.config.endpoint)
-                .header("Content-Type", "application/soap+xml;charset=UTF-8")
-                .header("Authorization", &self.config.auth_header())
-                .send(body)
+        let mut builder = ureq::Agent::config_builder();
+        if let Some(timeout) = timeout {
+            builder = builder.timeout_global(Some(timeout));
         }
-        .map_err(|e| Error::Backend(format!("winrm request failed: {e}")))?;
+        let agent: ureq::Agent = arc_core::proxy::apply_proxy(builder)
+            .map_err(|e| Error::Backend(format!("winrm proxy config failed: {e}")))?
+            .build()
+            .into();
+        let mut resp = agent
+            .post(&self.config.endpoint)
+            .header("Content-Type", "application/soap+xml;charset=UTF-8")
+            .header("Authorization", &self.config.auth_header())
+            .send(body)
+            .map_err(|e| Error::Backend(format!("winrm request failed: {e}")))?;
         resp.body_mut()
             .read_to_string()
             .map_err(|e| Error::Protocol(format!("winrm response read failed: {e}")))

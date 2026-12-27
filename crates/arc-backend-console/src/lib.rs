@@ -93,7 +93,10 @@ pub fn resolve_proxmox_qemu(
 ) -> Result<ConsoleTicket> {
     let base = base_url.trim_end_matches('/');
     let url = format!("{base}/api2/json/nodes/{node}/qemu/{vmid}/vncproxy");
-    let mut resp = ureq::post(&url)
+    let agent = arc_core::proxy::build_agent()
+        .map_err(|e| Error::Backend(format!("proxmox proxy config failed: {e}")))?;
+    let mut resp = agent
+        .post(&url)
         .header("Authorization", &format!("PVEAPIToken={api_token}"))
         .send_form([("websocket", "1")])
         .map_err(|e| {

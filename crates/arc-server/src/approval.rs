@@ -69,12 +69,14 @@ pub fn ask_blocking(
     action: &str,
     arguments: &Value,
 ) -> Result<(), Refusal> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(config.timeout_s)))
-        // A redirect away from the configured reviewer is not followed.
-        .max_redirects(0)
-        .build()
-        .into();
+    let builder = arc_core::proxy::apply_proxy(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(config.timeout_s)))
+            // A redirect away from the configured reviewer is not followed.
+            .max_redirects(0),
+    )
+    .map_err(|e| Refusal::Unusable(format!("approval proxy config failed: {e}")))?;
+    let agent: ureq::Agent = builder.build().into();
     let body = ApprovalBody {
         question,
         action: action.to_string(),
