@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_core::Protocol;
-use arc_core::backend::Endpoint;
+use arc_core::backend::{BackendFileOp, Endpoint};
 use arc_core::coords::Rect;
 use arc_core::error::{Error, Result};
 use arc_core::{Frame, SessionHandle, SessionManager, StepRecord};
@@ -297,11 +297,131 @@ pub struct App {
 struct JobEntry {
     agent: Agent,
     session: String,
-    job: SshJob,
+    job: JobKind,
+}
+
+enum JobKind {
+    Ssh(SshJob),
+    Backend(Arc<BackendJob>),
+}
+
+impl JobKind {
+    fn snapshot(&self) -> JobSnapshot {
+        match self {
+            JobKind::Ssh(job) => job.snapshot(),
+            JobKind::Backend(job) => job.snapshot(),
+        }
+    }
+
+    fn cancel(&self) {
+        match self {
+            JobKind::Ssh(job) => job.cancel(),
+            JobKind::Backend(job) => job.cancel(),
+        }
+    }
+}
+
+struct BackendJob {
+    started: Instant,
+    state: Mutex<JobSnapshot>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl BackendJob {
+    fn start(
+        handle: Arc<SessionHandle>,
+        command: String,
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> Arc<Self> {
+        let initial = JobSnapshot {
+            command: command.clone(),
+            running: true,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+            cancelled: false,
+            elapsed_ms: 0,
+        };
+        let job = Arc::new(Self {
+            started: Instant::now(),
+            state: Mutex::new(initial),
+            task: Mutex::new(None),
+        });
+        let worker = job.clone();
+        let join = tokio::spawn(async move {
+            let result = handle.terminal(&command, timeout, max_output_bytes).await;
+            let elapsed_ms = worker.started.elapsed().as_millis() as u64;
+            if let Ok(mut state) = worker.state.lock() {
+                if state.cancelled {
+                    return;
+                }
+                state.running = false;
+                state.elapsed_ms = elapsed_ms;
+                match result {
+                    Ok(out) => {
+                        state.exit_code = Some(out.exit_code);
+                        state.stdout = out.stdout;
+                        state.stderr = out.stderr;
+                        state.truncated = out.truncated;
+                        state.timed_out = out.timed_out;
+                    }
+                    Err(err) => {
+                        state.stderr = err.to_string();
+                    }
+                }
+            }
+        });
+        if let Ok(mut task) = job.task.lock() {
+            *task = Some(join);
+        }
+        job
+    }
+
+    fn snapshot(&self) -> JobSnapshot {
+        let mut snapshot = self
+            .state
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| JobSnapshot {
+                command: String::new(),
+                running: false,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: "terminal job state lock poisoned".into(),
+                truncated: false,
+                timed_out: false,
+                cancelled: false,
+                elapsed_ms: self.started.elapsed().as_millis() as u64,
+            });
+        if snapshot.running {
+            snapshot.elapsed_ms = self.started.elapsed().as_millis() as u64;
+        }
+        snapshot
+    }
+
+    fn cancel(&self) {
+        if let Ok(mut state) = self.state.lock()
+            && state.running
+        {
+            state.running = false;
+            state.cancelled = true;
+            state.elapsed_ms = self.started.elapsed().as_millis() as u64;
+        }
+        if let Ok(mut task) = self.task.lock()
+            && let Some(handle) = task.take()
+        {
+            handle.abort();
+        }
+    }
 }
 
 /// Running jobs kept per session; finished ones are pruned on the next start.
 const MAX_TERMINAL_JOBS: usize = 16;
+/// Maximum file size transferred natively via a backend (e.g. WinRM SOAP).
+const MAX_NATIVE_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024;
 static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
 
 /// Result of starting, polling or cancelling a background SSH command.
@@ -875,7 +995,16 @@ impl App {
         self.session(agent, id)?;
         self.lock_meta()?.remove(id);
         if let Ok(mut jobs) = self.lock_jobs() {
-            jobs.retain(|_, entry| entry.session != id);
+            let removed: Vec<String> = jobs
+                .iter()
+                .filter(|(_, entry)| entry.session == id)
+                .map(|(job_id, _)| job_id.clone())
+                .collect();
+            for job_id in removed {
+                if let Some(entry) = jobs.remove(&job_id) {
+                    entry.job.cancel();
+                }
+            }
         }
         self.sessions.close(id).await
     }
@@ -897,33 +1026,21 @@ impl App {
             })
             .unwrap_or_default();
         if let Ok(mut jobs) = self.lock_jobs() {
-            jobs.retain(|_, entry| entry.agent != *agent);
+            let removed: Vec<String> = jobs
+                .iter()
+                .filter(|(_, entry)| entry.agent == *agent)
+                .map(|(job_id, _)| job_id.clone())
+                .collect();
+            for job_id in removed {
+                if let Some(entry) = jobs.remove(&job_id) {
+                    entry.job.cancel();
+                }
+            }
         }
         for id in &ids {
             let _ = self.sessions.close(id).await;
         }
         ids.len()
-    }
-
-    fn ssh(
-        &self,
-        agent: &Agent,
-        id: &str,
-        capability: Capability,
-    ) -> Result<(Arc<SessionHandle>, Arc<Companion>)> {
-        let handle = self.check_session(agent, id, capability)?;
-        let companion = self
-            .lock_meta()?
-            .get(id)
-            .and_then(|meta| meta.companion.clone());
-        // The lock is released above: `target` takes it again.
-        let companion = companion.ok_or_else(|| {
-            Error::Unsupported(
-                "ssh",
-                format!("device {} has no `ssh` option", self.target(id)),
-            )
-        })?;
-        Ok((handle, companion))
     }
 
     /// Checks that this agent may run `command` on the device's terminal,
@@ -986,7 +1103,8 @@ impl App {
         ))
     }
 
-    /// Starts one background command on the device over SSH and keeps a handle
+    /// Starts one background command on the device over SSH, or directly on a
+    /// backend with native `terminal` capability (e.g. WinRM), keeping a handle
     /// in the gateway for polling or cancelling.
     pub async fn terminal_start(
         &self,
@@ -997,7 +1115,18 @@ impl App {
         max_output_bytes: usize,
     ) -> Result<TerminalJobReport> {
         self.check_terminal(agent, id, command)?;
-        let (_, companion) = self.ssh(agent, id, Capability::Terminal)?;
+        let handle = self.check_session(agent, id, Capability::Terminal)?;
+        let companion = self
+            .lock_meta()?
+            .get(id)
+            .and_then(|meta| meta.companion.clone());
+        let use_native = companion.is_none() && handle.backend().capabilities().terminal;
+        if companion.is_none() && !use_native {
+            return Err(Error::Unsupported(
+                "ssh",
+                format!("device {} has no `ssh` option", self.target(id)),
+            ));
+        }
         {
             let mut jobs = self.lock_jobs()?;
             let finished: Vec<String> = jobs
@@ -1020,10 +1149,21 @@ impl App {
                 )));
             }
         }
-        let job = companion
-            .ssh
-            .start_job(command, max_output_bytes, timeout)
-            .await?;
+        let job = if let Some(companion) = companion {
+            JobKind::Ssh(
+                companion
+                    .ssh
+                    .start_job(command, max_output_bytes, timeout)
+                    .await?,
+            )
+        } else {
+            JobKind::Backend(BackendJob::start(
+                handle,
+                command.to_owned(),
+                timeout,
+                max_output_bytes,
+            ))
+        };
         let snapshot = job.snapshot();
         let job_id = format!(
             "j-{:x}-{:x}",
@@ -1064,12 +1204,15 @@ impl App {
         Ok(job_report(job_id.to_owned(), job.snapshot()))
     }
 
-    fn terminal_job(&self, agent: &Agent, id: &str, job_id: &str) -> Result<SshJob> {
+    fn terminal_job(&self, agent: &Agent, id: &str, job_id: &str) -> Result<JobKind> {
         let _ = self.check_session(agent, id, Capability::Terminal)?;
         let jobs = self.lock_jobs()?;
         jobs.get(job_id)
             .filter(|entry| entry.agent == *agent && entry.session == id)
-            .map(|entry| entry.job.clone())
+            .map(|entry| match &entry.job {
+                JobKind::Ssh(job) => JobKind::Ssh(job.clone()),
+                JobKind::Backend(job) => JobKind::Backend(job.clone()),
+            })
             .ok_or_else(|| {
                 Error::InvalidArgument(format!(
                     "terminal job {job_id:?} was not found in session {id:?}"
@@ -1083,6 +1226,32 @@ impl App {
             .map_err(|_| Error::Backend("terminal jobs lock poisoned".into()))
     }
 
+    /// Resolves `local_name` under `files_dir`, refusing traversal or symlink escapes.
+    fn resolve_local_file(&self, local_name: &str) -> Result<PathBuf> {
+        let reject = || {
+            Error::InvalidArgument(format!(
+                "local_name must be a relative file path without `..` inside the transfer directory: {local_name:?}"
+            ))
+        };
+        let mut names = 0;
+        for component in Path::new(local_name).components() {
+            match component {
+                std::path::Component::Normal(_) => names += 1,
+                std::path::Component::CurDir => {}
+                _ => return Err(reject()),
+            }
+        }
+        if local_name.contains('\0') || names == 0 {
+            return Err(reject());
+        }
+        let root = std::fs::canonicalize(&*self.files_dir).map_err(Error::from_io)?;
+        let path = root.join(local_name);
+        if local_escapes(&root, &path).map_err(Error::from_io)? {
+            return Err(reject());
+        }
+        Ok(path)
+    }
+
     /// Copies one file between the transfer directory and the device.
     pub async fn file_transfer(
         &self,
@@ -1093,16 +1262,76 @@ impl App {
         remote: &str,
     ) -> Result<FileTransfer> {
         self.check_file(agent, id, remote)?;
-        let (_, companion) = self.ssh(agent, id, Capability::FileTransfer)?;
+        let handle = self.check_session(agent, id, Capability::FileTransfer)?;
+        let companion = self
+            .lock_meta()?
+            .get(id)
+            .and_then(|meta| meta.companion.clone());
+        if let Some(companion) = companion {
+            return match direction {
+                Direction::Upload => companion.ssh.upload(local, remote).await,
+                Direction::Download => companion.ssh.download(remote, local).await,
+            };
+        }
+        if !handle.backend().capabilities().file_transfer {
+            return Err(Error::Unsupported(
+                "ssh",
+                format!("device {} has no `ssh` option", self.target(id)),
+            ));
+        }
         match direction {
-            Direction::Upload => companion.ssh.upload(local, remote).await,
-            Direction::Download => companion.ssh.download(remote, local).await,
+            Direction::Upload => {
+                let local_path = self.resolve_local_file(local)?;
+                let meta = std::fs::metadata(&local_path).map_err(|error| {
+                    Error::InvalidArgument(format!(
+                        "{} is not a readable file: {error}",
+                        local_path.display()
+                    ))
+                })?;
+                if !meta.is_file() {
+                    return Err(Error::InvalidArgument(format!(
+                        "{} is not a regular file",
+                        local_path.display()
+                    )));
+                }
+                let bytes = std::fs::read(&local_path).map_err(Error::from_io)?;
+                let transferred = handle.file_upload(remote, &bytes).await?;
+                Ok(FileTransfer {
+                    direction,
+                    local: local_path,
+                    remote: remote.to_owned(),
+                    bytes: transferred,
+                })
+            }
+            Direction::Download => {
+                std::fs::create_dir_all(&*self.files_dir).map_err(Error::from_io)?;
+                let local_path = self.resolve_local_file(local)?;
+                let bytes = handle
+                    .file_download(remote, MAX_NATIVE_DOWNLOAD_BYTES)
+                    .await?;
+                if let Some(parent) = local_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(Error::from_io)?;
+                }
+                let root = std::fs::canonicalize(&*self.files_dir).map_err(Error::from_io)?;
+                if local_escapes(&root, &local_path).map_err(Error::from_io)? {
+                    return Err(Error::InvalidArgument(format!(
+                        "local_name escapes transfer directory: {local:?}"
+                    )));
+                }
+                std::fs::write(&local_path, &bytes).map_err(Error::from_io)?;
+                Ok(FileTransfer {
+                    direction,
+                    local: local_path,
+                    remote: remote.to_owned(),
+                    bytes: bytes.len() as u64,
+                })
+            }
         }
     }
 
-    /// Manages one remote path over the device's SSH companion (list, stat,
-    /// read, write, mkdir, remove or rename). File allow/deny globs apply to
-    /// every path this touches.
+    /// Manages one remote path over the device's SSH companion or native
+    /// backend (list, stat, read, write, mkdir, remove or rename). File
+    /// allow/deny globs apply to every path this touches.
     pub async fn file_manage(
         &self,
         agent: &Agent,
@@ -1120,46 +1349,90 @@ impl App {
             self.check_file(agent, id, to)?;
         }
         let (action, to) = (request.action, request.to.as_deref());
-        let (_, companion) = self.ssh(agent, id, Capability::FileTransfer)?;
-        let ssh = &companion.ssh;
+        let handle = self.check_session(agent, id, Capability::FileTransfer)?;
+        let companion = self
+            .lock_meta()?
+            .get(id)
+            .and_then(|meta| meta.companion.clone());
         let mut report = FileReport::new(action, path);
-        match action {
-            FileAction::List => {
-                let listing = ssh.list_dir(path).await?;
-                report.entries = Some(listing.entries);
-                report.truncated = Some(listing.truncated);
+        if let Some(companion) = companion {
+            let ssh = &companion.ssh;
+            match action {
+                FileAction::List => {
+                    let listing = ssh.list_dir(path).await?;
+                    report.entries = Some(listing.entries);
+                    report.truncated = Some(listing.truncated);
+                }
+                FileAction::Stat => {
+                    let info = ssh.stat_path(path).await?;
+                    report.kind = Some(info.kind);
+                    report.size = info.size;
+                }
+                FileAction::Read => {
+                    let content = ssh
+                        .read_file(path, request.max_bytes.unwrap_or(64 * 1024))
+                        .await?;
+                    report.text = Some(content.text);
+                    report.bytes = Some(content.bytes);
+                    report.truncated = Some(content.truncated);
+                }
+                FileAction::Write => {
+                    let text = request.text.as_deref().ok_or_else(|| {
+                        Error::InvalidArgument("`text` is required for write".into())
+                    })?;
+                    report.bytes = Some(ssh.write_file(path, text).await?);
+                }
+                FileAction::Mkdir => ssh.make_dir(path).await?,
+                FileAction::Remove => ssh.remove_path(path).await?,
+                FileAction::Rename => {
+                    let to = to
+                        .map(str::trim)
+                        .filter(|to| !to.is_empty())
+                        .ok_or_else(|| {
+                            Error::InvalidArgument("`to` is required for rename".into())
+                        })?;
+                    ssh.rename_path(path, to).await?;
+                    report.to = Some(to.to_owned());
+                }
             }
-            FileAction::Stat => {
-                let info = ssh.stat_path(path).await?;
-                report.kind = Some(info.kind);
-                report.size = info.size;
-            }
-            FileAction::Read => {
-                let content = ssh
-                    .read_file(path, request.max_bytes.unwrap_or(64 * 1024))
-                    .await?;
-                report.text = Some(content.text);
-                report.bytes = Some(content.bytes);
-                report.truncated = Some(content.truncated);
-            }
+            return Ok(report);
+        }
+        if !handle.backend().capabilities().file_transfer {
+            return Err(Error::Unsupported(
+                "ssh",
+                format!("device {} has no `ssh` option", self.target(id)),
+            ));
+        }
+        let op = match action {
+            FileAction::List => BackendFileOp::List,
+            FileAction::Stat => BackendFileOp::Stat,
+            FileAction::Read => BackendFileOp::Read {
+                max_bytes: request.max_bytes.unwrap_or(64 * 1024),
+            },
             FileAction::Write => {
                 let text = request
                     .text
-                    .as_deref()
                     .ok_or_else(|| Error::InvalidArgument("`text` is required for write".into()))?;
-                report.bytes = Some(ssh.write_file(path, text).await?);
+                BackendFileOp::Write { text }
             }
-            FileAction::Mkdir => ssh.make_dir(path).await?,
-            FileAction::Remove => ssh.remove_path(path).await?,
+            FileAction::Mkdir => BackendFileOp::Mkdir,
+            FileAction::Remove => BackendFileOp::Remove,
             FileAction::Rename => {
                 let to = to
                     .map(str::trim)
                     .filter(|to| !to.is_empty())
                     .ok_or_else(|| Error::InvalidArgument("`to` is required for rename".into()))?;
-                ssh.rename_path(path, to).await?;
-                report.to = Some(to.to_owned());
+                BackendFileOp::Rename { to: to.to_owned() }
             }
-        }
+        };
+        let res = handle.file_manage(path, op).await?;
+        report.entries = res.entries;
+        report.kind = res.kind;
+        report.size = res.size;
+        report.text = res.text;
+        report.bytes = res.bytes;
+        report.truncated = res.truncated;
+        report.to = res.to;
         Ok(report)
     }
 
@@ -1563,6 +1836,21 @@ fn unix_millis() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis())
+}
+
+/// `true` when a symlink on the way to `path` leads out of `root`.
+fn local_escapes(root: &Path, path: &Path) -> std::io::Result<bool> {
+    let mut existing = path;
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                existing = existing.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(!std::fs::canonicalize(existing)?.starts_with(root))
 }
 
 /// Creates a directory readable by its owner only, where the platform has
@@ -2162,14 +2450,16 @@ mod tests {
     #[tokio::test]
     async fn terminal_uses_native_backend_without_ssh() {
         use arc_core::backend::{
-            BackendCapabilities, BackendCommandOutput, BackendFactory, ClipboardOp, DisplayInfo,
-            SessionBackend,
+            BackendCapabilities, BackendCommandOutput, BackendFactory, BackendFileResult,
+            ClipboardOp, DisplayInfo, SessionBackend,
         };
         use arc_core::frame::Frame;
         use arc_core::input::InputEvent;
         use async_trait::async_trait;
 
-        struct NativeTermBackend;
+        struct NativeTermBackend {
+            files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        }
         #[async_trait]
         impl SessionBackend for NativeTermBackend {
             fn protocol(&self) -> Protocol {
@@ -2178,6 +2468,7 @@ mod tests {
             fn capabilities(&self) -> BackendCapabilities {
                 BackendCapabilities {
                     terminal: true,
+                    file_transfer: true,
                     ..BackendCapabilities::default()
                 }
             }
@@ -2217,6 +2508,9 @@ mod tests {
                 _timeout: Duration,
                 _max_output_bytes: usize,
             ) -> Result<BackendCommandOutput> {
+                if command == "slow" {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
                 Ok(BackendCommandOutput {
                     stdout: format!("ran:{command}"),
                     stderr: String::new(),
@@ -2226,22 +2520,100 @@ mod tests {
                     duration_ms: 1,
                 })
             }
+            async fn file_upload(&self, remote: &str, bytes: &[u8]) -> Result<u64> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(remote.to_string(), bytes.to_vec());
+                Ok(bytes.len() as u64)
+            }
+            async fn file_download(&self, remote: &str, _max_bytes: u64) -> Result<Vec<u8>> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .get(remote)
+                    .cloned()
+                    .ok_or_else(|| Error::Backend("not found".into()))
+            }
+            async fn file_manage(
+                &self,
+                path: &str,
+                op: BackendFileOp,
+            ) -> Result<BackendFileResult> {
+                let mut files = self.files.lock().unwrap();
+                match op {
+                    BackendFileOp::List => {
+                        let mut entries: Vec<String> = files.keys().cloned().collect();
+                        entries.sort();
+                        Ok(BackendFileResult {
+                            entries: Some(entries),
+                            truncated: Some(false),
+                            ..BackendFileResult::default()
+                        })
+                    }
+                    BackendFileOp::Stat => {
+                        let size = files.get(path).map(|b| b.len() as u64);
+                        Ok(BackendFileResult {
+                            kind: Some("file".into()),
+                            size,
+                            ..BackendFileResult::default()
+                        })
+                    }
+                    BackendFileOp::Read { max_bytes } => {
+                        let data = files.get(path).cloned().unwrap_or_default();
+                        let truncated = data.len() > max_bytes;
+                        let slice = &data[..data.len().min(max_bytes)];
+                        Ok(BackendFileResult {
+                            text: Some(String::from_utf8_lossy(slice).into_owned()),
+                            bytes: Some(slice.len() as u64),
+                            truncated: Some(truncated),
+                            ..BackendFileResult::default()
+                        })
+                    }
+                    BackendFileOp::Write { text } => {
+                        let len = text.len() as u64;
+                        files.insert(path.to_string(), text.into_bytes());
+                        Ok(BackendFileResult {
+                            bytes: Some(len),
+                            ..BackendFileResult::default()
+                        })
+                    }
+                    BackendFileOp::Mkdir => Ok(BackendFileResult::default()),
+                    BackendFileOp::Remove => {
+                        files.remove(path);
+                        Ok(BackendFileResult::default())
+                    }
+                    BackendFileOp::Rename { to } => {
+                        let data = files.remove(path).unwrap_or_default();
+                        files.insert(to.clone(), data);
+                        Ok(BackendFileResult {
+                            to: Some(to),
+                            ..BackendFileResult::default()
+                        })
+                    }
+                }
+            }
             async fn disconnect(&self) {}
         }
 
-        struct NativeTermFactory;
+        struct NativeTermFactory {
+            files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        }
         #[async_trait]
         impl BackendFactory for NativeTermFactory {
             fn protocol(&self) -> Protocol {
                 Protocol::Winrm
             }
             async fn create(&self, _ep: &Endpoint) -> Result<Arc<dyn SessionBackend>> {
-                Ok(Arc::new(NativeTermBackend))
+                Ok(Arc::new(NativeTermBackend {
+                    files: self.files.clone(),
+                }))
             }
         }
 
+        let files = Arc::new(Mutex::new(HashMap::new()));
         let mut backends = arc_core::backend::BackendRegistry::new();
-        backends.register(Arc::new(NativeTermFactory), &[]);
+        backends.register(Arc::new(NativeTermFactory { files }), &[]);
         let dir = tempfile::tempdir().unwrap();
         let devices =
             DeviceStore::open(dir.path().join("devices.db"), &MasterKey::random().unwrap())
@@ -2259,12 +2631,194 @@ mod tests {
         ep.username = Some("admin".into());
         ep.password = Some(arc_core::SecretString::new("secret"));
         let session = app.connect(&agent, None, Some(ep)).await.unwrap();
+
+        // Synchronous terminal
         let out = app
             .terminal(&agent, &session.id, "whoami", Duration::from_secs(5), 1024)
             .await
             .unwrap();
         assert_eq!(out.stdout, "ran:whoami");
         assert_eq!(out.exit_code, Some(0));
+
+        // Background terminal_start + terminal_status completion
+        let job = app
+            .terminal_start(&agent, &session.id, "bg-ok", Duration::from_secs(5), 1024)
+            .await
+            .unwrap();
+        let mut done = job.clone();
+        for _ in 0..50 {
+            done = app
+                .terminal_status(&agent, &session.id, &job.job_id)
+                .unwrap();
+            if !done.running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!done.running);
+        assert_eq!(done.stdout, "ran:bg-ok");
+        assert_eq!(done.exit_code, Some(0));
+
+        // Background terminal_start + terminal_cancel
+        let slow = app
+            .terminal_start(&agent, &session.id, "slow", Duration::from_secs(30), 1024)
+            .await
+            .unwrap();
+        assert!(slow.running);
+        let cancelled = app
+            .terminal_cancel(&agent, &session.id, &slow.job_id)
+            .unwrap();
+        assert!(!cancelled.running);
+        assert!(cancelled.cancelled);
+
+        // Native file_transfer upload + download + traversal rejection
+        std::fs::write(dir.path().join("up.txt"), b"payload-123").unwrap();
+        let up = app
+            .file_transfer(
+                &agent,
+                &session.id,
+                Direction::Upload,
+                "up.txt",
+                "C:\\remote\\up.txt",
+            )
+            .await
+            .unwrap();
+        assert_eq!(up.bytes, 11);
+        let down = app
+            .file_transfer(
+                &agent,
+                &session.id,
+                Direction::Download,
+                "sub/down.txt",
+                "C:\\remote\\up.txt",
+            )
+            .await
+            .unwrap();
+        assert_eq!(down.bytes, 11);
+        assert_eq!(
+            std::fs::read(dir.path().join("sub/down.txt")).unwrap(),
+            b"payload-123"
+        );
+        let traversal = app
+            .file_transfer(
+                &agent,
+                &session.id,
+                Direction::Download,
+                "../escape.txt",
+                "C:\\remote\\up.txt",
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(traversal, Error::InvalidArgument(_)),
+            "{traversal}"
+        );
+
+        // Native file_manage (all 7 actions)
+        let write = app
+            .file_manage(
+                &agent,
+                &session.id,
+                FileRequest {
+                    action: FileAction::Write,
+                    path: "C:\\a.txt".into(),
+                    to: None,
+                    text: Some("hello".into()),
+                    max_bytes: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(write.bytes, Some(5));
+        let stat = app
+            .file_manage(
+                &agent,
+                &session.id,
+                FileRequest {
+                    action: FileAction::Stat,
+                    path: "C:\\a.txt".into(),
+                    to: None,
+                    text: None,
+                    max_bytes: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(stat.kind.as_deref(), Some("file"));
+        assert_eq!(stat.size, Some(5));
+        let read = app
+            .file_manage(
+                &agent,
+                &session.id,
+                FileRequest {
+                    action: FileAction::Read,
+                    path: "C:\\a.txt".into(),
+                    to: None,
+                    text: None,
+                    max_bytes: Some(4),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.text.as_deref(), Some("hell"));
+        assert_eq!(read.truncated, Some(true));
+        let list = app
+            .file_manage(
+                &agent,
+                &session.id,
+                FileRequest {
+                    action: FileAction::List,
+                    path: "C:\\".into(),
+                    to: None,
+                    text: None,
+                    max_bytes: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(list.entries.unwrap().contains(&"C:\\a.txt".to_string()));
+        app.file_manage(
+            &agent,
+            &session.id,
+            FileRequest {
+                action: FileAction::Mkdir,
+                path: "C:\\dir".into(),
+                to: None,
+                text: None,
+                max_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+        let ren = app
+            .file_manage(
+                &agent,
+                &session.id,
+                FileRequest {
+                    action: FileAction::Rename,
+                    path: "C:\\a.txt".into(),
+                    to: Some("C:\\b.txt".into()),
+                    text: None,
+                    max_bytes: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ren.to.as_deref(), Some("C:\\b.txt"));
+        app.file_manage(
+            &agent,
+            &session.id,
+            FileRequest {
+                action: FileAction::Remove,
+                path: "C:\\b.txt".into(),
+                to: None,
+                text: None,
+                max_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

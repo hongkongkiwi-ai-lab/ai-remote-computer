@@ -1075,6 +1075,28 @@ impl SessionHandle {
             .await
     }
 
+    /// Uploads raw file bytes directly to the backend (e.g. WinRM).
+    pub async fn file_upload(&self, remote: &str, bytes: &[u8]) -> Result<u64> {
+        self.require_connected()?;
+        self.backend.file_upload(remote, bytes).await
+    }
+
+    /// Downloads raw file bytes directly from the backend (e.g. WinRM).
+    pub async fn file_download(&self, remote: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        self.require_connected()?;
+        self.backend.file_download(remote, max_bytes).await
+    }
+
+    /// Performs a file management operation directly on the backend (e.g. WinRM).
+    pub async fn file_manage(
+        &self,
+        path: &str,
+        op: crate::backend::BackendFileOp,
+    ) -> Result<crate::backend::BackendFileResult> {
+        self.require_connected()?;
+        self.backend.file_manage(path, op).await
+    }
+
     fn not_connected(&self) -> Error {
         Error::NotConnected(self.state().label().to_string())
     }

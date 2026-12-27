@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use arc_core::Protocol;
 use arc_core::backend::{
-    BackendCapabilities, BackendCommandOutput, BackendFactory, ClipboardOp, DisplayInfo, Endpoint,
-    SessionBackend,
+    BackendCapabilities, BackendCommandOutput, BackendFactory, BackendFileOp, BackendFileResult,
+    ClipboardOp, DisplayInfo, Endpoint, SessionBackend,
 };
 use arc_core::error::{Error, Result};
 use arc_core::frame::Frame;
@@ -81,6 +81,7 @@ impl SessionBackend for WinrmBackend {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             terminal: true,
+            file_transfer: true,
             ..BackendCapabilities::default()
         }
     }
@@ -164,6 +165,33 @@ impl SessionBackend for WinrmBackend {
             timed_out: out.timed_out,
             duration_ms: out.duration_ms,
         })
+    }
+
+    async fn file_upload(&self, remote: &str, bytes: &[u8]) -> Result<u64> {
+        let config = self.config.clone();
+        let remote = remote.to_string();
+        let bytes = bytes.to_vec();
+        tokio::task::spawn_blocking(move || WinrmClient::new(config).upload_bytes(&remote, &bytes))
+            .await
+            .map_err(|e| Error::Backend(format!("winrm upload task failed: {e}")))?
+    }
+
+    async fn file_download(&self, remote: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let config = self.config.clone();
+        let remote = remote.to_string();
+        tokio::task::spawn_blocking(move || {
+            WinrmClient::new(config).download_bytes(&remote, max_bytes)
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("winrm download task failed: {e}")))?
+    }
+
+    async fn file_manage(&self, path: &str, op: BackendFileOp) -> Result<BackendFileResult> {
+        let config = self.config.clone();
+        let path = path.to_string();
+        tokio::task::spawn_blocking(move || WinrmClient::new(config).file_manage(&path, op))
+            .await
+            .map_err(|e| Error::Backend(format!("winrm file_manage task failed: {e}")))?
     }
 
     async fn disconnect(&self) {
