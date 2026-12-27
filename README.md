@@ -113,7 +113,10 @@ Requires Rust 1.94 or newer (stable).
 ```sh
 git clone https://github.com/hongkongkiwi-ai-lab/ai-remote-computer
 cd ai-remote-computer
-cargo install --path crates/arc-cli   # installs the `arc` binary
+cargo install --path crates/arc-cli   # slim default build: vnc, ard, rdp, ssh
+# Optional backends are opt-in via Cargo features:
+# cargo install --path crates/arc-cli --features rustdesk,cdp,winrm,android,console
+# (or --features all-backends)
 arc doctor
 ```
 
@@ -150,9 +153,9 @@ arc probe 192.168.1.10                 # what a VNC / Screen Sharing server offe
 arc probe 10.0.0.5 --protocol rdp      # which security an RDP server picks
 ```
 
-### Manage the saved devices in a terminal UI
+### Manage the saved devices in a terminal UI (frozen)
 
-`arc-devices` lists the devices of the same store as `arc devices` and adds, edits, tests and removes them with the keyboard, so there are no flags to remember:
+`arc-devices` is kept as-is (frozen) and lists the devices of the same store as `arc devices`; it adds, edits, tests and removes them with the keyboard, so there are no flags to remember:
 
 ```sh
 cargo install --path crates/arc-devices
@@ -472,7 +475,7 @@ posted to `/mcp/<agent>` counts; `/healthz` does not.
 | `rdp` | User + password (CredSSP/NLA or TLS) | Classic bitmap graphics (works on every Windows/xrdp). Options: `domain`, `graphics=pipeline` (default) or `bitmap`, `tls=strict` (default `accept-untrusted`), `width`/`height` (both, 640-8192) to request a desktop size, `layout` for the keyboard layout id sent to the server. |
 | `ssh` | SSH key/agent (`BatchMode=yes`; no prompt) | Terminal and file access with no display: `terminal`, `terminal_start`/`terminal_status`/`terminal_cancel`, `file_transfer` and `file_manage` work on the device itself; `screenshot`, `input`, `clipboard` and `displays` answer that an SSH device has no display. `username` and `port` (default 22) build `[user@]host`; `ssh_options` adds allowlisted `ssh` options such as `IdentityFile=...`. |
 | `android` | ADB device (`emulator-5554`, USB serial, or `host:port` with `port`) | Frames from `adb exec-out screencap -p` and input through `adb shell input` (`tap`, `swipe` for drags and long press, `text` for character keys, `keyevent` for named keys). Needs the `adb` binary (option `binary` or `ARC_ADB`); `port` runs `adb connect` first. Clipboard, wheel scrolling, mouse back/forward and app-level shortcuts are not supported; hotkeys send the key without held modifiers. |
-| `rustdesk` | RustDesk password, server key | Drives an external `headless-client` (set `options.binary` or `ARC_RUSTDESK_CLIENT`). Option `server=host:port`. Experimental; no clipboard, no SSH companion. |
+| `rustdesk` | RustDesk password, server key | Drives an external `headless-client` (set `options.binary` or `ARC_RUSTDESK_CLIENT`). Option `server=host:port`. Opt-in via `--features rustdesk` in `arc-cli`. Experimental; no clipboard, no SSH companion. |
 
 Options shared by every protocol that has an SSH companion (`vnc`, `ard`,
 `rdp`). An `ssh` device is its own companion: use the `ssh_options` option on

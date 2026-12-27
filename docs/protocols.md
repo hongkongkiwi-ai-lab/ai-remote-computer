@@ -341,10 +341,7 @@ The workspace also provides clean-room protocol crates wired into `Protocol`:
 - **`cdp` (`arc-backend-cdp`)**: Chrome DevTools Protocol client (default port
   `9222`) for target discovery, navigation, JS evaluation, viewport screenshots,
   accessibility tree snapshots, input dispatch, and CSS selector queries.
-- **`arc-node` (`crates/arc-node`)**: platform-neutral UI tree model
-  (`AccessibilityPlatform`, `UiNode`), wire protocol (`NodeRequest`/`NodeResponse`),
-  and TCP/Unix JSON-lines `NodeClient` mirroring UI Automation, NSAccessibility,
-  and AT-SPI.
+  Opt-in in `arc-cli` via `--features cdp`.
 - **`winrm` (`arc-backend-winrm`)**: Windows Remote Management WS-Man HTTP/HTTPS
   SOAP client (default port `5985`/`5986`) for shell creation, command
   execution, base64 stream decoding, and cleanup. Supports synchronous
@@ -352,12 +349,19 @@ The workspace also provides clean-room protocol crates wired into `Protocol`:
   `file_transfer` (chunked base64 upload/download), and `file_manage`
   (`list`/`stat`/`read`/`write`/`mkdir`/`remove`/`rename` via PowerShell
   `-EncodedCommand`) directly over SOAP when no `ssh` companion is configured.
+  Opt-in in `arc-cli` via `--features winrm`.
 - **`console` (`arc-backend-console`)**: VM and cloud console WebSocket ticket
   resolvers (default port `443`) for Proxmox VE, Apache Guacamole, VMware
-  vSphere/ESXi WebMKS, and generic noVNC endpoints. Proxmox, vSphere, and noVNC
-  delegate to the WebSocket RFB backend; Guacamole uses the built-in
-  `GuacamoleBackend` WebSocket client (`size`/`img`/`blob`/`end`/`copy`/`sync`,
-  clipboard streams, and mouse/key events).
+  vSphere/ESXi WebMKS (best-effort helper, untested against live ESXi), and
+  generic noVNC endpoints. Proxmox, vSphere, and noVNC delegate to the
+  WebSocket RFB backend; Guacamole uses the built-in `GuacamoleBackend`
+  WebSocket client (`size`/`img`/`blob`/`end`/`copy`/`sync`, clipboard streams,
+  and mouse/key events). Opt-in in `arc-cli` via `--features console`.
+
+Optional backends in `arc-cli` (`android`, `cdp`, `console`, `rustdesk`,
+`winrm`) are disabled in default builds so the standard `arc` binary ships only
+`vnc`, `ard`, `rdp`, and `ssh`; enable individual backends or pass
+`--features all-backends`.
 
 ## MCP resources, progress, and human handoff
 

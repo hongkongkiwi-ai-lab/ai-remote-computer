@@ -22,7 +22,6 @@ arc-backend-android = { path = "crates/arc-backend-android" }
 arc-backend-cdp = { path = "crates/arc-backend-cdp" }
 arc-backend-winrm = { path = "crates/arc-backend-winrm" }
 arc-backend-console = { path = "crates/arc-backend-console" }
-arc-node = { path = "crates/arc-node" }
 arc-ocr = { path = "crates/arc-ocr" }
 arc-server = { path = "crates/arc-server" }
 arc-ssh = { path = "crates/arc-ssh" }

@@ -27,7 +27,7 @@ REST client ───────▶ axum ────┘   │         │     
 | `arc-store` | `devices.enc`, master-key resolution, configuration directory |
 | `arc-policy` | `Policy`: device patterns, denied capabilities, approval rules, decision parsing |
 | `arc-server` | `App`, `ArcMcp` (tools), REST router, bearer tokens, approval client, audit log |
-| `arc-cli` | The `arc` binary: `serve`, `devices`, `screenshot`, `probe`, `doctor` |
+| `arc-cli` | The `arc` binary: `serve`, `devices`, `screenshot`, `probe`, `doctor` (default builds include `vnc`/`ard`, `rdp`, `ssh`; optional backends are behind Cargo features `android`, `cdp`, `console`, `rustdesk`, `winrm`, or `all-backends`) |
 
 `App` attributes every request to an `Agent`, applies the policy, asks for
 approval where the policy says so, writes the audit log, and only hands out

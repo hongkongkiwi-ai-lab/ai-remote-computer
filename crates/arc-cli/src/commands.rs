@@ -17,17 +17,22 @@ use rmcp::ServiceExt;
 use crate::config;
 use crate::{DevicesCommand, ScreenshotArgs, ServeArgs};
 
-/// Builds the backend registry with every protocol this build supports.
+/// Builds the backend registry with every protocol enabled in this build.
 pub fn backends() -> Arc<BackendRegistry> {
     let mut registry = BackendRegistry::new();
     // VNC and macOS Screen Sharing share the RFB client.
     registry.register(Arc::new(arc_backend_vnc::VncFactory), &[Protocol::Ard]);
     registry.register(Arc::new(arc_backend_rdp::RdpFactory), &[]);
+    #[cfg(feature = "rustdesk")]
     registry.register(Arc::new(arc_backend_rustdesk::RustdeskFactory), &[]);
     registry.register(Arc::new(arc_ssh::SshFactory), &[]);
+    #[cfg(feature = "android")]
     registry.register(Arc::new(arc_backend_android::AndroidFactory), &[]);
+    #[cfg(feature = "cdp")]
     registry.register(Arc::new(arc_backend_cdp::CdpFactory), &[]);
+    #[cfg(feature = "winrm")]
     registry.register(Arc::new(arc_backend_winrm::WinrmFactory), &[]);
+    #[cfg(feature = "console")]
     registry.register(Arc::new(arc_backend_console::ConsoleFactory), &[]);
     Arc::new(registry)
 }
@@ -711,21 +716,24 @@ pub async fn doctor() -> Result<(), String> {
         },
         Err(error) => warn("policy", &error.to_string()),
     }
-    let headless = std::env::var_os("ARC_RUSTDESK_CLIENT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("headless-client"));
-    let found = headless.components().count() > 1 && headless.exists();
-    let on_path = !found
-        && std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path).any(|dir| dir.join(&headless).exists())
-        });
-    if found || on_path {
-        ok("rustdesk sidecar", &headless.display().to_string());
-    } else {
-        warn(
-            "rustdesk sidecar",
-            "headless-client not found; set ARC_RUSTDESK_CLIENT to use rustdesk devices",
-        );
+    #[cfg(feature = "rustdesk")]
+    {
+        let headless = std::env::var_os("ARC_RUSTDESK_CLIENT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("headless-client"));
+        let found = headless.components().count() > 1 && headless.exists();
+        let on_path = !found
+            && std::env::var_os("PATH").is_some_and(|path| {
+                std::env::split_paths(&path).any(|dir| dir.join(&headless).exists())
+            });
+        if found || on_path {
+            ok("rustdesk sidecar", &headless.display().to_string());
+        } else {
+            warn(
+                "rustdesk sidecar",
+                "headless-client not found; set ARC_RUSTDESK_CLIENT to use rustdesk devices",
+            );
+        }
     }
     Ok(())
 }
