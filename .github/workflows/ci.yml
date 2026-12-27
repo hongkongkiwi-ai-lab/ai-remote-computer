@@ -91,8 +91,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: VNC fixture (Xvfb + x11vnc)
         run: |
+          docker network create arc-test-net
           docker build -t arc-test-vnc tests/fixtures/vnc
-          docker run -d --rm --name arc-test-vnc -p 5901:5900 -p 5902:5902 arc-test-vnc
+          docker run -d --rm --name arc-test-vnc --network arc-test-net -p 5901:5900 -p 5902:5902 arc-test-vnc
+      - name: Guacamole daemon fixture (guacd)
+        run: |
+          docker run -d --rm --name arc-test-guacd --network arc-test-net -p 4822:4822 guacamole/guacd:1.5.5
       - name: RDP fixture (xrdp)
         run: |
           docker build -t arc-test-rdp tests/fixtures/rdp
@@ -100,7 +104,7 @@ jobs:
       - name: Wait for the fixtures to listen
         run: |
           # Docker's port proxy accepts before the server does, so probe inside the containers.
-          for container_port in arc-test-vnc:5900 arc-test-vnc:5902 arc-test-rdp:3389; do
+          for container_port in arc-test-vnc:5900 arc-test-vnc:5902 arc-test-guacd:4822 arc-test-rdp:3389; do
             container=${container_port%%:*}
             port=${container_port##*:}
             for _ in $(seq 1 60); do
@@ -116,11 +120,27 @@ jobs:
           ARC_TEST_VNC_PASSWORD: vncpass
           # Port 5902 is the same desktop behind x11vnc -ssl (VeNCrypt).
           ARC_TEST_VNC_TLS: 127.0.0.1:5902
-      - name: Live console test (noVNC and Proxmox WS over live x11vnc)
+      - name: Live console test (noVNC, Proxmox WS, and Guacamole over live x11vnc/guacd)
         run: cargo test -p arc-backend-console --test live_console -- --ignored --nocapture --test-threads=1
         env:
           ARC_TEST_VNC: 127.0.0.1:5901
           ARC_TEST_VNC_PASSWORD: vncpass
+          ARC_TEST_GUACD: 127.0.0.1:4822
+          ARC_TEST_GUACD_VNC_HOST: arc-test-vnc
+      - name: Live CDP test (headless Chromium)
+        run: |
+          google-chrome --headless=new --disable-gpu --no-sandbox \
+            --remote-debugging-port=19222 \
+            --user-data-dir=/tmp/arc-cdp \
+            about:blank >/tmp/arc-cdp.log 2>&1 &
+          cdp_pid=$!
+          trap 'kill "$cdp_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 60); do
+            curl -sf http://127.0.0.1:19222/json/version >/dev/null && break
+            sleep 0.5
+          done
+          ARC_TEST_CDP=http://127.0.0.1:19222 \
+            cargo test -p arc-backend-cdp --test live_cdp -- --ignored --nocapture --test-threads=1
       - name: Live RDP test
         run: cargo test -p arc-backend-rdp --test live_rdp -- --ignored --nocapture
         env:

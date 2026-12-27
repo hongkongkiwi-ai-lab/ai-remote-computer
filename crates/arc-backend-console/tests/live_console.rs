@@ -324,6 +324,230 @@ async fn proxmox_live_ticket_and_websocket_proxy() {
     server_task.abort();
 }
 
+async fn spawn_guacd_ws_bridge(
+    guacd_addr: String,
+    vnc_host: String,
+    vnc_port: String,
+    vnc_password: String,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    fn encode_guac(opcode: &str, args: &[&str]) -> String {
+        let mut out = format!("{}.{}", opcode.chars().count(), opcode);
+        for arg in args {
+            out.push_str(&format!(",{}.{}", arg.chars().count(), arg));
+        }
+        out.push(';');
+        out
+    }
+
+    async fn read_instruction(
+        reader: &mut (impl AsyncReadExt + Unpin),
+        buf: &mut Vec<u8>,
+    ) -> std::io::Result<Option<(String, Vec<String>)>> {
+        let mut tmp = [0u8; 4096];
+        loop {
+            if let Some((end, elems)) = parse_one(buf) {
+                buf.drain(..end);
+                if let Some((opcode, rest)) = elems.split_first() {
+                    return Ok(Some((opcode.clone(), rest.to_vec())));
+                }
+            }
+            let n = reader.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    fn parse_one(buf: &[u8]) -> Option<(usize, Vec<String>)> {
+        let mut elems = Vec::new();
+        let mut pos = 0;
+        loop {
+            let dot_rel = buf[pos..].iter().position(|&b| b == b'.')?;
+            let len_str = std::str::from_utf8(&buf[pos..pos + dot_rel]).ok()?;
+            let char_len: usize = len_str.parse().ok()?;
+            let val_start = pos + dot_rel + 1;
+            let tail = std::str::from_utf8(&buf[val_start..]).ok()?;
+            let mut val_end = val_start;
+            let mut count = 0;
+            for ch in tail.chars() {
+                if count == char_len {
+                    break;
+                }
+                val_end += ch.len_utf8();
+                count += 1;
+            }
+            if count < char_len || val_end >= buf.len() {
+                return None;
+            }
+            let delim = buf[val_end];
+            elems.push(String::from_utf8_lossy(&buf[val_start..val_end]).into_owned());
+            pos = val_end + 1;
+            if delim == b';' {
+                return Some((pos, elems));
+            }
+            if delim != b',' {
+                return None;
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let task = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let ws = tokio_tungstenite::accept_hdr_async(
+            stream,
+            |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+             mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                let uri = req.uri().to_string();
+                assert!(
+                    uri.starts_with("/websocket-tunnel?"),
+                    "unexpected guacamole WS URI: {uri}"
+                );
+                if let Some(proto) = req.headers().get("sec-websocket-protocol") {
+                    resp.headers_mut()
+                        .insert("sec-websocket-protocol", proto.clone());
+                }
+                Ok(resp)
+            },
+        )
+        .await
+        .expect("accept guacamole WS");
+
+        let guacd = TcpStream::connect(&guacd_addr)
+            .await
+            .expect("connect guacd");
+        let (mut gr, mut gw) = guacd.into_split();
+        let mut gbuf = Vec::new();
+
+        // Perform guacd VNC handshake.
+        gw.write_all(encode_guac("select", &["vnc"]).as_bytes())
+            .await
+            .expect("send select");
+        gw.flush().await.expect("flush select");
+
+        let (op, args) = read_instruction(&mut gr, &mut gbuf)
+            .await
+            .expect("read args")
+            .expect("args instruction");
+        assert_eq!(op, "args", "expected args from guacd, got {op}");
+
+        let setup = [
+            encode_guac("size", &["1024", "768", "96"]),
+            encode_guac("audio", &[]),
+            encode_guac("video", &[]),
+            encode_guac("image", &["image/png"]),
+        ];
+        for msg in &setup {
+            gw.write_all(msg.as_bytes()).await.expect("send setup");
+        }
+
+        let values: Vec<String> = args
+            .iter()
+            .map(|name| match name.as_str() {
+                "hostname" => vnc_host.clone(),
+                "port" => vnc_port.clone(),
+                "password" => vnc_password.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        let val_refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        gw.write_all(encode_guac("connect", &val_refs).as_bytes())
+            .await
+            .expect("send connect");
+        gw.flush().await.expect("flush connect");
+
+        let (ready_op, _ready_args) = read_instruction(&mut gr, &mut gbuf)
+            .await
+            .expect("read ready")
+            .expect("ready instruction");
+        assert_eq!(
+            ready_op, "ready",
+            "expected ready from guacd, got {ready_op}"
+        );
+
+        let (mut ws_sink, mut ws_stream) = ws.split();
+        let to_ws = tokio::spawn(async move {
+            let mut tmp = [0u8; 8192];
+            loop {
+                while let Some((end, _)) = parse_one(&gbuf) {
+                    let raw = String::from_utf8_lossy(&gbuf[..end]).into_owned();
+                    gbuf.drain(..end);
+                    if ws_sink.send(Message::Text(raw.into())).await.is_err() {
+                        return;
+                    }
+                }
+                match gr.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => gbuf.extend_from_slice(&tmp[..n]),
+                }
+            }
+        });
+        let to_guacd = tokio::spawn(async move {
+            while let Some(Ok(msg)) = ws_stream.next().await {
+                match msg {
+                    Message::Text(t) => {
+                        if gw.write_all(t.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if gw.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        });
+        let _ = tokio::join!(to_ws, to_guacd);
+    });
+    (addr, task)
+}
+
+#[tokio::test]
+#[ignore = "requires ARC_TEST_GUACD, ARC_TEST_GUACD_VNC_HOST, ARC_TEST_VNC_PASSWORD"]
+async fn guacamole_live_over_guacd() {
+    let Ok(guacd_addr) = std::env::var("ARC_TEST_GUACD") else {
+        eprintln!("ARC_TEST_GUACD not set, skipping");
+        return;
+    };
+    let vnc_host =
+        std::env::var("ARC_TEST_GUACD_VNC_HOST").unwrap_or_else(|_| "arc-test-vnc".into());
+    let vnc_port = std::env::var("ARC_TEST_GUACD_VNC_PORT").unwrap_or_else(|_| "5900".into());
+    let vnc_password = std::env::var("ARC_TEST_VNC_PASSWORD").unwrap_or_else(|_| "vncpass".into());
+
+    let (addr, bridge_task) =
+        spawn_guacd_ws_bridge(guacd_addr, vnc_host, vnc_port, vnc_password).await;
+
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(ConsoleFactory), &[]);
+    let sessions = Arc::new(SessionManager::new(Arc::new(registry)));
+
+    let mut endpoint = Endpoint::new(Protocol::Console, format!("http://{addr}"));
+    endpoint
+        .options
+        .insert("provider".into(), "guacamole".into());
+    endpoint
+        .options
+        .insert("auth_token".into(), "test-token".into());
+    endpoint.options.insert("connection_id".into(), "1".into());
+
+    let session = sessions
+        .connect(endpoint)
+        .await
+        .expect("connect Guacamole over guacd");
+    assert_eq!(session.state(), SessionState::Connected);
+
+    let colours = wait_for_desktop_frame(&session).await;
+    assert!(colours > 1, "expected multi-colour desktop over guacd");
+
+    let _ = sessions.close(&session.id).await;
+    bridge_task.abort();
+}
+
 #[tokio::test]
 #[ignore = "requires ARC_TEST_GUACAMOLE, ARC_TEST_GUACAMOLE_TOKEN, ARC_TEST_GUACAMOLE_CONNECTION_ID"]
 async fn guacamole_live_tunnel_env() {

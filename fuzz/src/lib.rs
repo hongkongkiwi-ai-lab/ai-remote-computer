@@ -184,6 +184,7 @@ pub fn vnc_session() -> Option<&'static Shared> {
                 generation: watch::channel(0).0,
                 updates: watch::channel(0).0,
                 clipboard: watch::channel(None).0,
+                cursor: Mutex::new(None),
                 closed: watch::channel(None).0,
                 clipboard_caps: Mutex::new(Default::default()),
                 writer: AsyncMutex::new(None),
