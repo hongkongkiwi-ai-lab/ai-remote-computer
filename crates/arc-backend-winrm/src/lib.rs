@@ -661,8 +661,11 @@ mod tests {
             .decode(b64)
             .unwrap();
         let u16s: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         assert_eq!(String::from_utf16(&u16s).unwrap(), "echo 'hi'");
     }
@@ -676,8 +679,11 @@ mod tests {
             .decode(b64)
             .unwrap();
         let u16s: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         String::from_utf16(&u16s).unwrap()
     }
