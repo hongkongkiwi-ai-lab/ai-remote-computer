@@ -186,7 +186,7 @@ jobs:
           tar -xzf "artifacts/arc-$VERSION-x86_64-unknown-linux-musl.tar.gz" -C dist/linux-amd64 arc
           tar -xzf "artifacts/arc-$VERSION-aarch64-unknown-linux-musl.tar.gz" -C dist/linux-arm64 arc
       # The arm64 stage runs apt under emulation on the amd64 runner of a tag push.
-      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Log in to ghcr.io
         if: github.event_name == 'push'
